@@ -9,6 +9,7 @@
 #include <ranges>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <cstddef>
 //#include "DynamicBitset.hpp"
@@ -167,7 +168,7 @@ namespace rank_partitions {
 struct piece_t {
 
   std::size_t    peer_count{0};
-  std::size_t    rank_index;
+  std::size_t    rank_index{0};
   piece_state_t  state {piece_state_t::free};
 
 };
@@ -181,60 +182,22 @@ struct piece_picker_t {
   std::vector<std::size_t>  rank_partition;
   downloading_set_t         download_set;
 
-  // bool next_parition_range_null(std::size_t current_index) {
-
-  //   std::size_t partition_value = rank_partition[current_index];
-
-  //   std::size_t next_partition_value =
-  //     current_index + 1 < rank_partition.size() ? rank_partition[current_index + 1 ] :  partition_value;
-
-  //   // if a differece exists that means current partition is not empty
-
-  //   return next_partition_value - partition_value;
-
-  // }
 
   bool paritition_exists(std::size_t current_index) {
 
-    return (rank_partition[current_index] < ranked_pieces.size());
+    return (current_index + 1) < rank_partition.size();
 
   }
 
   bool partition_has_pieces(std::size_t current_index) {
 
-    if (!paritition_exists(current_index)) return false;
+    assert( paritition_exists(current_index) );
 
-    return rank_partition[current_index+1] - rank_partition[current_index];
-
-  }
-
-  std::optional<std::size_t> next_partiton_with_pieces_from (std::size_t partition) {
-
-    for(std::size_t current = partition + 1 ; current < rank_partition.size(); ++current) {
-
-      if (partition_has_pieces(current)) return current;
-
-    }
-
-    return std::nullopt;
+    return rank_partition[current_index + 1] - rank_partition[current_index];
 
   }
 
-  std::optional<std::size_t> prev_partition_with_pieces_from(std::size_t partition) {
-
-    if (partition <= rank_partitions::seed_space_index) return std::nullopt;
-
-    for (std::size_t current = partition - 1 ; current >=  rank_partitions::seed_space_index; --current) {
-
-      if (partition_has_pieces(current)) return current;
-
-    }
-
-    return std::nullopt;
-
-  }
-
-  static std::size_t get_rank(piece_t& piece) {
+  static std::size_t derive_rank(piece_t& piece) {
 
     // Since peer ranks are determeined by thier peer count and
     // inflights and seed spaces already occupy the first two indexes
@@ -262,53 +225,61 @@ public:
 
   }
 
+  std::size_t piece_count() const {
+
+    return piece_map.size();
+
+  }
+
   // for haves
   void increase_piece_rank(std::size_t piece_index) {
 
     auto& piece = piece_map[piece_index];
 
-    // const std::size_t old_rank = get_rank(piece);
+    const std::size_t new_rank = ( piece.peer_count++, derive_rank(piece) ); // increase peer_count then return new rank
 
-    const std::size_t new_rank = ( piece.peer_count++, get_rank(piece) ); // increase peer_count then return new rank
+    // The switching piece here is the last piece in the peers old rank (before peer count increase)
+    //
+    auto& switching_piece = piece_map[ ranked_pieces [ rank_partition[new_rank] - 1 ] ];
 
-    // objective: swap this piece position with last piece in old rank.
+    std::swap( ranked_pieces[piece.rank_index], ranked_pieces[switching_piece.rank_index] );
 
-    //std::optional<std::size_t> next_partiiton_with_pieces = next_partiton_with_pieces_from(old_rank);
+    std::swap( piece.rank_index, switching_piece.rank_index);
 
-    // std::size_t last_piece_in_old_rank = -1 + ( next_partiiton_with_pieces
-    //   ? rank_partition[next_partiiton_with_pieces.value()]
-    //   : piece_map.size()
-    // );
+    if (!paritition_exists(new_rank)) rank_partition.push_back( piece_count() );
 
-    std::size_t last_piece_in_old_rank = rank_partition[new_rank] - 1;
-
-    std::size_t piece_old_rank_index = piece.rank_index;
-
-    std::swap(ranked_pieces[piece_old_rank_index], ranked_pieces[last_piece_in_old_rank]);
-
-    piece_map[ranked_pieces[last_piece_in_old_rank]] .rank_index = last_piece_in_old_rank;
-    piece_map[ranked_pieces[piece_old_rank_index]]   .rank_index = piece_old_rank_index;
-
-    // next objective adjust rank parittion table accordingly
-
-    if (!paritition_exists(new_rank)) rank_partition.push_back(piece_map.size());
-
-    // for (std::size_t stale_empty_value = rank_partition[new_rank], rank = new_rank; rank != std::numeric_limits<std::size_t>::max(); --rank) {
-
-    //   if (rank_partition[rank] != stale_empty_value) break;
-
-
-    // }
-
-    rank_partition[new_rank] = last_piece_in_old_rank;
+    rank_partition[new_rank] = piece.rank_index;
 
   }
 
-  void decrease_piece_rank(std::size_t);   // for disconnects and such
+  void decrease_piece_rank(std::size_t piece_index) {
+
+    auto& piece = piece_map[piece_index];
+
+    assert(piece.peer_count > 0);
+
+    const std::size_t rank = derive_rank(piece);
+
+    // The switching piece here is the first piece in the pieces old rank (before peer count reduction)
+    //
+    auto& switching_piece = piece_map[ ranked_pieces[rank_partition[rank]] ];
+
+    std::swap( ranked_pieces[piece.rank_index], ranked_pieces[switching_piece.rank_index] );
+
+    std::swap( piece.rank_index, switching_piece.rank_index );
+
+    rank_partition[rank] += 1;
+
+    --piece.peer_count;
+
+  }
+
   //bool rebuild_on_new_bitfield(DynamicBitset&);   // for new connects bitfield message
   //void rebuild_on_dead_bitfield(DynamicBitset&, bool is_seeder); // on peer disconnect
+
   void assign_blocks();
   void reclaim_assigned_blocks();
+
   void block_completion_notification(std::size_t piece, std::size_t block_index);
 
 };

@@ -18,7 +18,7 @@ int main() {
 
   for (std::size_t i = 1000; i != 0; --i) {
 
-    for(const auto& a : piece_manager.ranked_pieces)  std::cout << a <<" : " << piece_manager.get_rank( piece_manager.piece_map[a] ) << "\t";
+    for(const auto& a : piece_manager.ranked_pieces)  std::cout << a <<" : " << piece_manager.derive_rank( piece_manager.piece_map[a] ) << "\t";
     std::cout << '\n';
     for(const auto& a : piece_manager.rank_partition) std::cout << a << "\t";
     std::cout << '\n';
@@ -28,13 +28,16 @@ int main() {
 
     std::chrono::time_point start__ = std::chrono::steady_clock::now();
 
-    piece_manager.increase_piece_rank(rand_piece);
+    //if (i > 300)
+      piece_manager.increase_piece_rank(rand_piece);
+      //else
+      //piece_manager.decrease_piece_rank(rand_piece);
 
     std::chrono::time_point end__ = std::chrono::steady_clock::now();
 
     dur = end__ - start__;
 
-    std::cout << "Piece: " << rand_piece << " Increased Rank\n";
+    std::cout << "Piece: " << rand_piece << ( true ? " Increased Rank\n" : " Decreased rank\n") ;
     std::cout << "---------------------------------------\n";
 
   }
