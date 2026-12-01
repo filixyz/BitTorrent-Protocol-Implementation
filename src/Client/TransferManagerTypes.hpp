@@ -5,17 +5,17 @@
 #include <cassert>
 #include <cstdint>
 #include <iterator>
+#include <numbers>
 #include <optional>
 #include <ranges>
 #include <type_traits>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <cstddef>
-//#include "DynamicBitset.hpp"
+#include "DynamicBitset.hpp"
 #include <chrono>
 #include "Constants.hpp"
-#include <iostream>
 
 struct piece_request_t {
 
@@ -107,21 +107,6 @@ public:
         std::chrono::steady_clock::now() - (*found).request_time
     );
 
-    // swap remove here.
-    // Faster execution in theory, but breaks, order in which pieces, where delegated to be
-    // requested, this might lead to pieces in higher priority being requested later than lesser
-    // priority ones.
-    //
-    // Example:
-    //
-    //    --sent_count;
-    //    auto boundary = request_list.begin() + sent_count;
-    //    std::iter_swap(found, boundary);
-    //    std::iter_swap(boundary, std::prev(request_list.end()));
-    //    request_list.pop_back();
-    //
-    // But since objects are 16bytes and are at max 1024 in count, std::vector::erase() will suffice.
-    //
     request_list.erase(found);
 
     --sent_count;
@@ -134,6 +119,11 @@ public:
 
 struct block_slot_t {
 
+};
+
+struct peer_stat_t {
+  bool seeding {false};
+  bool interesting {false};
 };
 
 enum class piece_state_t: std::uint8_t {
@@ -156,7 +146,6 @@ struct piece_downloading_t {
   block_slot_t piece_storage;
 };
 
-
 namespace rank_partitions {
 
   static constexpr std::size_t static_count           {2};
@@ -167,20 +156,20 @@ namespace rank_partitions {
 
 struct piece_t {
 
-  std::size_t    peer_count{0};
+  std::size_t    references{0};
   std::size_t    rank_index{0};
   piece_state_t  state {piece_state_t::free};
 
 };
 
-struct piece_picker_t {
+struct piece_manager_t {
 
-  using downloading_set_t = std::unordered_set <std::size_t, piece_downloading_t>;
-
-  std::vector<piece_t>      piece_map;
-  std::vector<std::size_t>  ranked_pieces;
-  std::vector<std::size_t>  rank_partition;
-  downloading_set_t         download_set;
+  DynamicBitset                         downloaded_pieces;
+  std::vector<piece_t>                  piece_map;
+  std::vector<std::size_t>              ranked_pieces;
+  std::vector<std::size_t>              rank_partition;
+  std::unordered_map
+    <std::size_t, piece_downloading_t>  downloading_pieces;
 
 
   bool paritition_exists(std::size_t current_index) {
@@ -189,15 +178,17 @@ struct piece_picker_t {
 
   }
 
+  // if parition does not exist and one proceeds to check if it has pieces
+  // thats UB fam, correct usage: check parition_exists(piece) first
+  // and then use that knowledge to shoot yourself in the foot if you want
+  //
   bool partition_has_pieces(std::size_t current_index) {
-
-    assert( paritition_exists(current_index) );
 
     return rank_partition[current_index + 1] - rank_partition[current_index];
 
   }
 
-  static std::size_t derive_rank(piece_t& piece) {
+  static std::size_t derive_rank(std::size_t references) {
 
     // Since peer ranks are determeined by thier peer count and
     // inflights and seed spaces already occupy the first two indexes
@@ -206,37 +197,19 @@ struct piece_picker_t {
     // that pieces rank should be situated after the seeds space index which is
     // 1 + pieces peer count AKA that pieces rank
 
-    return piece.peer_count + rank_partitions::seed_space_index;
+    return references + rank_partitions::seed_space_index;
 
   }
 
-public:
-
-  piece_picker_t(std::size_t piece_count)
-    : piece_map(piece_count), ranked_pieces(piece_count), rank_partition( rank_partitions::static_count )
-  {
-
-    for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
-      piece_map[index].rank_index = index;
-      ranked_pieces[index] = index;
-    }
-
-    rank_partition.push_back(piece_count);
-
-  }
-
-  std::size_t piece_count() const {
-
-    return piece_map.size();
-
-  }
-
-  // for haves
   void increase_piece_rank(std::size_t piece_index) {
 
     auto& piece = piece_map[piece_index];
 
-    const std::size_t new_rank = ( piece.peer_count++, derive_rank(piece) ); // increase peer_count then return new rank
+    piece.references++;
+
+    if ( piece.state != piece_state_t::free ) return;
+
+    const std::size_t new_rank = derive_rank(piece.references); // increase peer_count then return new rank
 
     // The switching piece here is the last piece in the peers old rank (before peer count increase)
     //
@@ -256,26 +229,109 @@ public:
 
     auto& piece = piece_map[piece_index];
 
-    assert(piece.peer_count > 0);
+    assert(piece.references > 0);
 
-    const std::size_t rank = derive_rank(piece);
+    const std::size_t old_reference_count = piece.references--;
+
+    if ( piece.state != piece_state_t::free ) return;
+
+    const std::size_t old_rank = derive_rank(old_reference_count);
 
     // The switching piece here is the first piece in the pieces old rank (before peer count reduction)
     //
-    auto& switching_piece = piece_map[ ranked_pieces[rank_partition[rank]] ];
+    auto& switching_piece = piece_map[ ranked_pieces[rank_partition[old_rank]] ];
 
     std::swap( ranked_pieces[piece.rank_index], ranked_pieces[switching_piece.rank_index] );
 
     std::swap( piece.rank_index, switching_piece.rank_index );
 
-    rank_partition[rank] += 1;
-
-    --piece.peer_count;
+    rank_partition[old_rank] += 1;
 
   }
 
-  //bool rebuild_on_new_bitfield(DynamicBitset&);   // for new connects bitfield message
-  //void rebuild_on_dead_bitfield(DynamicBitset&, bool is_seeder); // on peer disconnect
+  void inflight_rank_move(std::size_t piece);
+  void dormant_rank_move(std::size_t piece);
+  void default_rank_move(std::size_t piece);
+
+
+public:
+
+  piece_manager_t(std::size_t piece_count)
+    : downloaded_pieces(piece_count), piece_map(piece_count), ranked_pieces(piece_count), rank_partition( rank_partitions::static_count )
+  {
+
+    for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
+      piece_map[index].rank_index = index;
+      ranked_pieces[index] = index;
+    }
+
+    rank_partition.push_back(piece_count);
+
+  }
+
+  std::size_t piece_count() const {
+
+    return piece_map.size();
+
+  }
+
+  std::optional<peer_stat_t> on_piece_have(std::size_t piece, DynamicBitset& bitfield) {
+
+    bool bit_was_set = bitfield.set(piece);
+
+    if ( !bit_was_set ) return std::nullopt;
+
+    peer_stat_t peer {};
+
+    if ( bitfield.all() ) { /* this guy just became a seeder */
+
+      for (auto p : std::views::iota(std::size_t(0), piece_count())) {
+
+        if ( p == piece ) continue;
+
+        decrease_piece_rank(p);
+
+      }
+
+      peer.seeding = true;
+
+    } else {
+
+      increase_piece_rank(piece);
+
+    }
+
+    if ( !downloaded_pieces.test(piece) ) peer.interesting = true;
+
+    return peer;
+
+  }
+
+  peer_stat_t on_new_bitfield (DynamicBitset& bitfield) {
+
+    // function has some internal redundancies but it looks really beautiful
+    // so fuck the performance gains of manual iterations and testing
+
+    peer_stat_t peer;
+
+    if ( bitfield.has_bits_not_in(downloaded_pieces) ) peer.interesting = true;
+
+    if ( bitfield.all()) peer.seeding = true;
+
+    else for ( auto piece : bitfield.set_bits() ) increase_piece_rank(piece);
+
+    return peer;
+
+  }
+
+  void on_leaving_bitfield(DynamicBitset& bitfield) {
+
+    if (bitfield.all()) return;
+
+    for ( auto piece : bitfield.set_bits() ) decrease_piece_rank(piece);
+
+  }
+
 
   void assign_blocks();
   void reclaim_assigned_blocks();

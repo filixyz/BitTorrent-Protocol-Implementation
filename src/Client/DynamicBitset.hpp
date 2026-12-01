@@ -41,6 +41,13 @@ private:
     iterator begin() const;
   };
 
+  void operator&=(const DynamicBitset&);
+  void operator|=(const DynamicBitset&);
+
+  DynamicBitset operator&(const DynamicBitset&) const;
+  DynamicBitset operator|(const DynamicBitset&) const;
+  DynamicBitset operator~() const;
+
 public:
 
   // stole this npos idea from boosts implementation.
@@ -49,18 +56,11 @@ public:
   DynamicBitset()=default;
   DynamicBitset(std::size_t count);
 
-  DynamicBitset operator&(const DynamicBitset&) const;
-  DynamicBitset operator|(const DynamicBitset&) const;
-  DynamicBitset operator~() const;
-  void operator&=(const DynamicBitset&);
-  void operator|=(const DynamicBitset&);
-
-  void set(std::size_t);
-  void reset(std::size_t);
+  bool set(std::size_t);
+  bool reset(std::size_t);
   void clear();
 
   bool test(std::size_t) const;
-  std::size_t count() const;
   bool any() const;
   bool all() const;
   bool none() const;
@@ -68,7 +68,7 @@ public:
   std::size_t find_first() const ;
   std::size_t find_next(std::size_t from) const;
   set_range_t set_bits() const;
-
+  std::size_t count() const;
   bool is_subset_of(const DynamicBitset&) const;
   bool has_bits_not_in(const DynamicBitset&) const;
 

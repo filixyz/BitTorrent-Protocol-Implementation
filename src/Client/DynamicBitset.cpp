@@ -18,19 +18,21 @@ constexpr DynamicBitset::bitfield_index DynamicBitset::get_index(std::size_t ind
 
 DynamicBitset::DynamicBitset(std::size_t count) : bitfield(words_length(count)), length(count) {};
 
+// replacec content with content read from payload
+//
 bool DynamicBitset::decode_as_payload (std::span<const std::uint8_t> bytes_view) {
 
-  // This decoder assumes that caller has already cleared the
-  // bitset if not clear whatever bits set remains since this
-  // population compute is basically an ORing
-
   if (bytes_view.size() != bytes_length(length))  return false;
+
+  if (bytes_view.empty()) return true;
 
   std::size_t remains = length & 7;
   std::uint8_t end_byte = bytes_view.back();
 
   if ( (remains != 0) and (end_byte & (UINT8_MAX>>remains)) )
     return false;
+
+  clear();
 
   std::size_t  word_offset = 0;
   std::size_t  byte_offset = 7;
@@ -113,13 +115,16 @@ bool DynamicBitset::is_subset_of(const DynamicBitset & other) const {
 }
 
 std::size_t DynamicBitset::count() const {
+
   std::size_t set_bits = 0;
 
   for (auto& word : bitfield)
     set_bits += static_cast<std::size_t>( std::popcount(word) );
 
   return set_bits;
+
 }
+
 
 bool DynamicBitset::any() const {
 
@@ -202,23 +207,27 @@ bool DynamicBitset::test(std::size_t index) const {
 
 }
 
-void DynamicBitset::set(std::size_t index){
+bool DynamicBitset::set(std::size_t index){
 
-  if (index >= length) return;
+  if (index >= length or test(index)) return false;
 
   auto bit = get_index(index);
 
   bitfield[bit.word_index] |= std::uint64_t(1)<<bit.index;
 
+  return true;
+
 }
 
-void DynamicBitset::reset(std::size_t index) {
+bool DynamicBitset::reset(std::size_t index) {
 
-  if (index >= length) return;
+  if (index >= length or !test(index)) return false;
 
   auto bit = get_index(index);
 
   bitfield[bit.word_index] &= ~(std::uint64_t(1)<<bit.index);
+
+  return true;
 
 }
 
