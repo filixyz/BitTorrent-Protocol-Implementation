@@ -4,11 +4,10 @@
 #include <iostream>
 #include "../Client/Randomer.hpp"
 #include <chrono>
-#include <ratio>
 
 int main() {
 
-  piece_picker_t piece_manager{10};
+  piece::manager_t piece_manager{10};
 
   int_randomer<std::size_t> random {std::size_t(0), std::size_t(9)};
 
@@ -18,7 +17,7 @@ int main() {
 
   for (std::size_t i = 1000; i != 0; --i) {
 
-    for(const auto& a : piece_manager.ranked_pieces)  std::cout << a <<" : " << piece_manager.derive_rank( piece_manager.piece_map[a] ) << "\t";
+    for(const auto& a : piece_manager.ranked_pieces)  std::cout << a <<" : " << piece_manager.derive_rank( piece_manager.piece_map[a].references ) << "\t";
     std::cout << '\n';
     for(const auto& a : piece_manager.rank_partition) std::cout << a << "\t";
     std::cout << '\n';
