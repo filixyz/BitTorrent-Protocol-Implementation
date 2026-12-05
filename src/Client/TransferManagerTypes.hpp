@@ -93,7 +93,7 @@ public:
   // This function removes the just recived block from the peers request list
   // and returns the rtt the block experienced on link, if not found return is nullopted
   //
-  [[nodiscard]] std::optional<rtt_duration> pop_recieved_block (std::uint32_t piece, std::uint32_t block) {
+  [[nodiscard]] std::optional<rtt_duration> pop_received_block (std::uint32_t piece, std::uint32_t block) {
 
     auto start = request_list.begin();
     auto last  = std::next(start, sent_count);
@@ -123,7 +123,7 @@ struct block_slot_t {
 
 };
 
-struct peer_stat_t {
+struct peer_status_t {
   bool seeding {false};
   bool interesting {false};
 };
@@ -134,13 +134,13 @@ enum class piece_state_t: std::uint8_t {
   completed,
   hashing,
   inflight,
-  free
+  missing
 };
 
 enum class block_state_t: std::uint8_t {
   unrequested,
   requested,
-  recieved,
+  received,
 };
 
 namespace rank_partitions {
@@ -155,9 +155,9 @@ namespace rank_partitions {
 
 struct piece_t {
 
-  std::size_t    references{0};
-  std::size_t    rank_index{0};
-  piece_state_t  state {piece_state_t::free};
+  std::size_t    availability{0};
+  std::size_t    rank_pos{0};
+  piece_state_t  state {piece_state_t::missing};
 
 };
 
@@ -169,38 +169,38 @@ struct download_tracker_t {
 
 };
 
-using inflight_map_t = std::unordered_map<std::size_t, download_tracker_t>;
+using inflight_downloads_t = std::unordered_map<std::size_t, download_tracker_t>;
 
 }
 
 struct manager_t {
 
-  DynamicBitset             downloaded;
-  std::vector<piece_t>      piece_map;
+  DynamicBitset             local_bitfield;
+  std::vector<piece_t>      pieces;
 
-  std::vector<std::size_t>  ranked_pieces;
-  std::vector<std::size_t>  rank_partition;
+  std::vector<std::size_t>  rank_order;
+  std::vector<std::size_t>  rank_heads;
 
-  std::vector<std::size_t>  inflights;
-  inflight_map_t            inflight_trackers;
+  std::vector<std::size_t>  inflight_order;
+  inflight_downloads_t      inflight_trackers;
 
-  bool paritition_exists(std::size_t current_index) {
+  bool partition_exists(std::size_t current_index) {
 
-    return (current_index + 1) < rank_partition.size();
+    return (current_index + 1) < rank_heads.size();
 
   }
 
   // if parition does not exist and one proceeds to check if it has pieces
-  // thats UB fam, correct usage: check parition_exists(piece) first
+  // thats UB fam, correct usage: check partition_exists(piece) first
   // and then use that knowledge to shoot yourself in the foot if you want
   //
-  bool partition_has_pieces(std::size_t current_index) {
+  bool partition_nonempty(std::size_t current_index) {
 
-    return rank_partition[current_index + 1] - rank_partition[current_index];
+    return rank_heads[current_index + 1] - rank_heads[current_index];
 
   }
 
-  constexpr static std::size_t derive_rank(std::size_t references) {
+  constexpr static std::size_t partition_of(std::size_t availability) {
 
     // Since peer ranks are determeined by thier peer count and
     // inflights and seed spaces already occupy the first two indexes
@@ -209,188 +209,188 @@ struct manager_t {
     // that pieces rank should be situated after the seeds space index which is
     // 1 + pieces peer count AKA that pieces rank
 
-    return references + rank_partitions::seed_space_index;
+    return availability + rank_partitions::seed_space_index;
 
   }
 
-  void increase_piece_rank(std::size_t piece_index) {
+  void add_availability(std::size_t piece_index) {
 
-    auto& piece = piece_map[piece_index];
+    auto& piece = pieces[piece_index];
 
-    piece.references++;
+    piece.availability++;
 
-    if ( piece.state != piece_state_t::free ) return;
+    if ( piece.state != piece_state_t::missing ) return;
 
-    const std::size_t new_rank = derive_rank(piece.references); // increase peer_count then return new rank
+    const std::size_t new_rank = partition_of(piece.availability); // increase peer_count then return new rank
 
     // The switching piece here is the last piece in the peers old rank (before peer count increase)
     //
-    auto& switching_piece = piece_map[ ranked_pieces [ rank_partition[new_rank] - 1 ] ];
+    auto& switching_piece = pieces[ rank_order [ rank_heads[new_rank] - 1 ] ];
 
-    std::swap( ranked_pieces[piece.rank_index], ranked_pieces[switching_piece.rank_index] );
+    std::swap( rank_order[piece.rank_pos], rank_order[switching_piece.rank_pos] );
 
-    std::swap( piece.rank_index, switching_piece.rank_index);
+    std::swap( piece.rank_pos, switching_piece.rank_pos);
 
-    if (!paritition_exists(new_rank)) rank_partition.push_back( piece_count() );
+    if (!partition_exists(new_rank)) rank_heads.push_back( piece_count() );
 
-    rank_partition[new_rank] = piece.rank_index;
+    rank_heads[new_rank] = piece.rank_pos;
 
   }
 
-  void decrease_piece_rank(std::size_t piece_index) {
+  void remove_availability(std::size_t piece_index) {
 
-    auto& piece = piece_map[piece_index];
+    auto& piece = pieces[piece_index];
 
-    assert(piece.references > 0);
+    assert(piece.availability > 0);
 
-    const std::size_t old_reference_count = piece.references--;
+    const std::size_t old_availability = piece.availability--;
 
-    if ( piece.state != piece_state_t::free ) return;
+    if ( piece.state != piece_state_t::missing ) return;
 
-    const std::size_t old_rank = derive_rank(old_reference_count);
+    const std::size_t old_rank = partition_of(old_availability);
 
     // The switching piece here is the first piece in the pieces old rank (before peer count reduction)
     //
-    auto& switching_piece = piece_map[ ranked_pieces[rank_partition[old_rank]] ];
+    auto& switching_piece = pieces[ rank_order[rank_heads[old_rank]] ];
 
-    std::swap( ranked_pieces[piece.rank_index], ranked_pieces[switching_piece.rank_index] );
+    std::swap( rank_order[piece.rank_pos], rank_order[switching_piece.rank_pos] );
 
-    std::swap( piece.rank_index, switching_piece.rank_index );
+    std::swap( piece.rank_pos, switching_piece.rank_pos );
 
-    rank_partition[old_rank] += 1;
+    rank_heads[old_rank] += 1;
 
   }
 
-  void remove_selected(std::size_t piece_index) {
+  void take_piece(std::size_t piece_index) {
 
-    auto& piece = piece_map[piece_index];
+    auto& piece = pieces[piece_index];
 
-    assert(piece.rank_index >= rank_partition[rank_partitions::seed_space_index]);
+    assert(piece.rank_pos >= rank_heads[rank_partitions::seed_space_index]);
 
-    assert(piece.state == piece_state_t::free);
+    assert(piece.state == piece_state_t::missing);
 
-    const auto actual_reference_count = piece.references;
+    const auto actual_availability = piece.availability;
 
-    while ( derive_rank(piece.references) != rank_partitions::seed_space_index ) decrease_piece_rank(piece_index);
+    while ( partition_of(piece.availability) != rank_partitions::seed_space_index ) remove_availability(piece_index);
 
-    auto& seed_space_first_piece = piece_map[ ranked_pieces[ rank_partition[rank_partitions::seed_space_index] ] ];
+    auto& seed_space_first_piece = pieces[ rank_order[ rank_heads[rank_partitions::seed_space_index] ] ];
 
-    std::swap(ranked_pieces[piece.rank_index], ranked_pieces[seed_space_first_piece.rank_index]);
+    std::swap(rank_order[piece.rank_pos], rank_order[seed_space_first_piece.rank_pos]);
 
-    std::swap(piece.rank_index, seed_space_first_piece.rank_index);
+    std::swap(piece.rank_pos, seed_space_first_piece.rank_pos);
 
-    rank_partition[rank_partitions::seed_space_index] += 1;
+    rank_heads[rank_partitions::seed_space_index] += 1;
 
-    piece.references = actual_reference_count;
+    piece.availability = actual_availability;
 
     piece.state = piece_state_t::inflight;
 
   }
 
-  void restore_selection(std::size_t piece_index) {
+  void release_piece(std::size_t piece_index) {
 
-    auto& piece = piece_map[piece_index];
+    auto& piece = pieces[piece_index];
 
-    assert(piece.rank_index < rank_partition[rank_partitions::seed_space_index]);
+    assert(piece.rank_pos < rank_heads[rank_partitions::seed_space_index]);
 
-    assert(piece.state != piece_state_t::free);
+    assert(piece.state != piece_state_t::missing);
 
-    const std::size_t selected_last_piece_index = rank_partition[rank_partitions::seed_space_index] - 1;
+    const std::size_t selected_last_piece_index = rank_heads[rank_partitions::seed_space_index] - 1;
 
-    auto& selected_last_piece = piece_map[ranked_pieces[selected_last_piece_index]];
+    auto& selected_last_piece = pieces[rank_order[selected_last_piece_index]];
 
-    std::swap(ranked_pieces[piece.rank_index], ranked_pieces[selected_last_piece.rank_index]);
+    std::swap(rank_order[piece.rank_pos], rank_order[selected_last_piece.rank_pos]);
 
-    std::swap(piece.rank_index, selected_last_piece.rank_index);
+    std::swap(piece.rank_pos, selected_last_piece.rank_pos);
 
-    rank_partition[rank_partitions::seed_space_index] = selected_last_piece_index;
+    rank_heads[rank_partitions::seed_space_index] = selected_last_piece_index;
 
-    const auto actual_reference_count = piece.references;
+    const auto actual_reference_count = piece.availability;
 
-    piece.references = 0;
+    piece.availability = 0;
 
-    piece.state = piece_state_t::free;
+    piece.state = piece_state_t::missing;
 
-    while ( derive_rank(piece.references) != derive_rank(actual_reference_count) ) increase_piece_rank(piece_index);
+    while ( partition_of(piece.availability) != partition_of(actual_reference_count) ) add_availability(piece_index);
 
   }
 
 public:
 
   manager_t(std::size_t piece_count)
-    : downloaded(piece_count), piece_map(piece_count), ranked_pieces(piece_count), rank_partition( rank_partitions::static_count )
+    : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
   {
 
     for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
-      piece_map[index].rank_index = index;
-      ranked_pieces[index] = index;
+      pieces[index].rank_pos = index;
+      rank_order[index] = index;
     }
 
-    rank_partition.push_back(piece_count);
+    rank_heads.push_back(piece_count);
 
   }
 
   std::size_t piece_count() const {
 
-    return piece_map.size();
+    return pieces.size();
 
   }
 
-  std::optional<peer_stat_t> on_piece_have(std::size_t piece, DynamicBitset& bitfield) {
+  std::optional<peer_status_t> on_peer_have(std::size_t piece, DynamicBitset& bitfield) {
 
     bool bit_was_set = bitfield.set(piece);
 
     if ( !bit_was_set ) return std::nullopt;
 
-    peer_stat_t peer {};
+    peer_status_t peer {};
 
     if ( bitfield.all() ) { /* this guy just became a seeder */
 
       for (auto p : std::views::iota(std::size_t(0), piece_count())) {
 
-        if ( p != piece ) decrease_piece_rank(p);
+        if ( p != piece ) remove_availability(p);
 
       }
 
       peer.seeding = true;
 
-    } else increase_piece_rank(piece);
+    } else add_availability(piece);
 
-    if ( !downloaded.test(piece) ) peer.interesting = true;
+    if ( !local_bitfield.test(piece) ) peer.interesting = true;
 
     return peer;
 
   }
 
-  peer_stat_t on_new_bitfield ( const DynamicBitset& bitfield ) {
+  peer_status_t on_peer_bitfield ( const DynamicBitset& bitfield ) {
 
     // function has some internal redundancies but it looks really beautiful
     // so fuck the (extremely minuscle) performance gains of manual iterations and testing
 
-    peer_stat_t peer;
+    peer_status_t peer;
 
-    if ( bitfield.has_bits_not_in(downloaded) ) peer.interesting = true;
+    if ( bitfield.has_bits_not_in(local_bitfield) ) peer.interesting = true;
 
     if ( bitfield.all()) peer.seeding = true;
 
-    else for ( auto piece : bitfield.set_bits() ) increase_piece_rank(piece);
+    else for ( auto piece : bitfield.set_bits() ) add_availability(piece);
 
     return peer;
 
   }
 
-  void on_leaving_bitfield( const DynamicBitset& bitfield ) {
+  void on_peer_left( const DynamicBitset& bitfield ) {
 
     if (bitfield.all()) return;
 
-    for ( auto piece : bitfield.set_bits() ) decrease_piece_rank(piece);
+    for ( auto piece : bitfield.set_bits() ) remove_availability(piece);
 
   }
 
   void assign_blocks(requests_list_t&, std::size_t);
-  void reclaim__blocks(requests_list_t& );
+  void reclaim_blocks(requests_list_t& );
 
-  void on_completed_block(std::size_t piece, std::size_t block_index);
+  void on_block_received(std::size_t piece, std::size_t block_index);
 
 };
 
