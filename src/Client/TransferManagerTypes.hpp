@@ -5,7 +5,6 @@
 #include <cassert>
 #include <cstdint>
 #include <iterator>
-#include <numbers>
 #include <optional>
 #include <ranges>
 #include <type_traits>
@@ -16,6 +15,15 @@
 #include "DynamicBitset.hpp"
 #include <chrono>
 #include "Constants.hpp"
+#include "PeerManagerTypes.hpp"
+#include "slot_pool.hpp"
+
+
+struct peer_ref {
+  // reference to peer spot;
+  void* peer;
+  std::size_t cached_generation;
+};
 
 namespace piece {
 
@@ -119,7 +127,14 @@ public:
 
 };
 
-struct block_slot_t {
+struct storage_key_t {
+
+  // pool reference
+  // slot key
+
+  void dispatch_hash() {}
+
+  void release() {}
 
 };
 
@@ -161,15 +176,19 @@ struct piece_t {
 
 };
 
-struct download_tracker_t {
+struct download_t {
 
-  std::size_t piece;
   std::vector<block_state_t> block_map {};
-  block_slot_t piece_storage;
+  std::vector<peer_ref>      block_src {};
+  storage_key_t storage;
+
+  download_t(std::size_t piece_count, storage_key_t storage_)
+  : block_map(piece_count, block_state_t::unrequested), block_src(piece_count), storage(std::move(storage_))
+  {}
 
 };
 
-using inflight_downloads_t = std::unordered_map<std::size_t, download_tracker_t>;
+using downloads_t = std::unordered_map<std::size_t, download_t>;
 
 }
 
@@ -181,8 +200,10 @@ struct manager_t {
   std::vector<std::size_t>  rank_order;
   std::vector<std::size_t>  rank_heads;
 
-  std::vector<std::size_t>  inflight_order;
-  inflight_downloads_t      inflight_trackers;
+  std::vector<std::size_t>  inflight_pieces;
+  std::vector<std::size_t>  corrupted_pieces;
+
+  downloads_t               downloading;
 
   bool partition_exists(std::size_t current_index) {
 
@@ -261,13 +282,13 @@ struct manager_t {
 
   }
 
-  void take_piece(std::size_t piece_index) {
+  void take_piece(std::size_t piece_index, piece_state_t state = piece_state_t::inflight) {
 
     auto& piece = pieces[piece_index];
 
     assert(piece.rank_pos >= rank_heads[rank_partitions::seed_space_index]);
 
-    assert(piece.state == piece_state_t::missing);
+    assert(piece.state == piece_state_t::missing && state == piece_state_t::missing);
 
     const auto actual_availability = piece.availability;
 
@@ -283,7 +304,7 @@ struct manager_t {
 
     piece.availability = actual_availability;
 
-    piece.state = piece_state_t::inflight;
+    piece.state = state;
 
   }
 
@@ -305,15 +326,96 @@ struct manager_t {
 
     rank_heads[rank_partitions::seed_space_index] = selected_last_piece_index;
 
-    const auto actual_reference_count = piece.availability;
+    const auto actual_availability = piece.availability;
 
     piece.availability = 0;
 
     piece.state = piece_state_t::missing;
 
-    while ( partition_of(piece.availability) != partition_of(actual_reference_count) ) add_availability(piece_index);
+    while ( partition_of(piece.availability) != partition_of(actual_availability) ) add_availability(piece_index);
 
   }
+
+
+  // These are skeleton implementations mostly concerned with happy paths
+
+  void track_download(std::size_t piece, storage_key_t& storage) {
+
+    auto [it, inserted] = downloading.try_emplace( piece, piece_count(), std::move(storage) );
+
+    assert(inserted);
+
+    inflight_pieces.push_back(piece);
+
+  }
+
+  [[nodiscard]] storage_key_t untrack_download(std::size_t piece) {
+
+    storage_key_t storage = std::move(downloading.at(piece).storage);
+
+    downloading.erase(piece);
+
+    auto removed = std::erase(inflight_pieces, piece);
+
+    assert(removed == 1);
+
+    return storage;
+
+  }
+
+  bool begin_download(std::size_t piece) {
+
+    auto storage = std::optional<storage_key_t>{}; // place holdder for actual allocation mechanism.
+
+    if (!storage) return false;
+
+    take_piece(piece);
+
+    track_download(piece, storage.value());
+
+    return true;
+  }
+
+  void begin_hashing(std::size_t piece) {
+
+    auto removed = std::erase(inflight_pieces, piece);
+
+    assert(removed == 1);
+
+    pieces[piece].state = piece_state_t::hashing;
+
+    auto& storage = downloading.at(piece).storage;
+
+    storage.dispatch_hash();
+
+  }
+
+  void piece_completed(std::size_t piece) {
+
+    pieces[piece].state = piece_state_t::completed;
+
+    auto storage = untrack_download(piece);
+
+    storage.release();
+
+    local_bitfield.set(piece);
+
+  }
+
+  void abort_download(std::size_t piece) {
+
+    release_piece(piece);
+
+    auto storage = untrack_download(piece);
+
+    storage.release();
+
+  }
+
+  void on_hash_failure() {
+
+  }
+
 
 public:
 
@@ -381,13 +483,16 @@ public:
 
   void on_peer_left( const DynamicBitset& bitfield ) {
 
-    if (bitfield.all()) return;
+    if ( bitfield.all() ) return;
 
     for ( auto piece : bitfield.set_bits() ) remove_availability(piece);
 
   }
 
-  void assign_blocks(requests_list_t&, std::size_t);
+  void assign_blocks( DynamicBitset& peer_bitfield, requests_list_t& peer_queue, std::size_t link_capacity ) {
+
+  }
+
   void reclaim_blocks(requests_list_t& );
 
   void on_block_received(std::size_t piece, std::size_t block_index);
