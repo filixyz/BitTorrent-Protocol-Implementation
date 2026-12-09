@@ -5,11 +5,13 @@
 #include <cassert>
 #include <cstdint>
 #include <iterator>
+#include <numbers>
 #include <optional>
 #include <ranges>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <cstddef>
 #include "DynamicBitset.hpp"
@@ -143,13 +145,12 @@ struct peer_status_t {
   bool interesting {false};
 };
 
-namespace {
-
 enum class piece_state_t: std::uint8_t {
   completed,
   hashing,
   inflight,
-  missing
+  missing,
+  parole
 };
 
 enum class block_state_t: std::uint8_t {
@@ -173,24 +174,33 @@ struct piece_t {
   std::size_t    availability{0};
   std::size_t    rank_pos{0};
   piece_state_t  state {piece_state_t::missing};
+  bool           parole_mode {false};
 
 };
+
+struct parole_piece {
+
+  std::size_t piece;
+  std::optional<peer_ref> delegate;
+
+};
+
+using blame_map_t = std::vector<peer_ref>;
 
 struct download_t {
 
   std::vector<block_state_t> block_map {};
-  std::vector<peer_ref>      block_src {};
-  storage_key_t storage;
+  blame_map_t                blame_map {};
+  storage_key_t              storage;
 
-  download_t(std::size_t piece_count, storage_key_t storage_)
-  : block_map(piece_count, block_state_t::unrequested), block_src(piece_count), storage(std::move(storage_))
+  download_t( std::size_t block_count, storage_key_t storage_ )
+  : block_map(block_count, block_state_t::unrequested), blame_map(block_count), storage(std::move(storage_))
   {}
 
 };
 
 using downloads_t = std::unordered_map<std::size_t, download_t>;
 
-}
 
 struct manager_t {
 
@@ -201,9 +211,17 @@ struct manager_t {
   std::vector<std::size_t>  rank_heads;
 
   std::vector<std::size_t>  inflight_pieces;
-  std::vector<std::size_t>  corrupted_pieces;
+  std::vector<parole_piece> parole_pieces; // These are for pieces to be retried
 
   downloads_t               downloading;
+
+  bool is_peer_paroling(peer_ref peer) {
+
+    if (parole_pieces.empty()) return false;
+
+    return false;
+
+  }
 
   bool partition_exists(std::size_t current_index) {
 
@@ -282,13 +300,13 @@ struct manager_t {
 
   }
 
-  void take_piece(std::size_t piece_index, piece_state_t state = piece_state_t::inflight) {
+  void take_piece(std::size_t piece_index) {
 
     auto& piece = pieces[piece_index];
 
     assert(piece.rank_pos >= rank_heads[rank_partitions::seed_space_index]);
 
-    assert(piece.state == piece_state_t::missing && state == piece_state_t::missing);
+    assert(piece.state == piece_state_t::missing);
 
     const auto actual_availability = piece.availability;
 
@@ -304,7 +322,7 @@ struct manager_t {
 
     piece.availability = actual_availability;
 
-    piece.state = state;
+    piece.state = piece_state_t::inflight;
 
   }
 
@@ -345,8 +363,6 @@ struct manager_t {
 
     assert(inserted);
 
-    inflight_pieces.push_back(piece);
-
   }
 
   [[nodiscard]] storage_key_t untrack_download(std::size_t piece) {
@@ -354,10 +370,6 @@ struct manager_t {
     storage_key_t storage = std::move(downloading.at(piece).storage);
 
     downloading.erase(piece);
-
-    auto removed = std::erase(inflight_pieces, piece);
-
-    assert(removed == 1);
 
     return storage;
 
@@ -371,6 +383,8 @@ struct manager_t {
 
     take_piece(piece);
 
+    inflight_pieces.push_back(piece);
+
     track_download(piece, storage.value());
 
     return true;
@@ -378,11 +392,11 @@ struct manager_t {
 
   void begin_hashing(std::size_t piece) {
 
-    auto removed = std::erase(inflight_pieces, piece);
+    auto& piece_obj = pieces[piece];
 
-    assert(removed == 1);
+    if (!piece_obj.parole_mode) std::erase(inflight_pieces, piece);
 
-    pieces[piece].state = piece_state_t::hashing;
+    piece_obj.state = piece_state_t::hashing;
 
     auto& storage = downloading.at(piece).storage;
 
@@ -392,7 +406,19 @@ struct manager_t {
 
   void piece_completed(std::size_t piece) {
 
-    pieces[piece].state = piece_state_t::completed;
+    auto& piece_obj = pieces[piece];
+
+    piece_obj.state = piece_state_t::completed;
+
+    if (piece_obj.parole_mode) {
+
+      auto found = std::find_if(parole_pieces.begin(), parole_pieces.end(), [&](const parole_piece& p) { return p.piece == piece; });
+
+      parole_pieces.erase(found);
+
+      piece_obj.parole_mode = false;
+
+    }
 
     auto storage = untrack_download(piece);
 
@@ -404,20 +430,72 @@ struct manager_t {
 
   void abort_download(std::size_t piece) {
 
-    release_piece(piece);
+    auto& piece_obj = pieces[piece];
+
+    if (piece_obj.parole_mode) {
+
+      auto found = std::find_if(parole_pieces.begin(), parole_pieces.end(), [&](const parole_piece& p) { return p.piece == piece; });
+
+      (*found).delegate.reset();
+
+      piece_obj.state = piece_state_t::parole;
+
+    } else {
+
+      std::erase(inflight_pieces, piece);
+
+      release_piece(piece);
+
+      piece_obj.state = piece_state_t::missing;
+
+    }
+
+
+    auto storage = untrack_download(piece);
+
+    storage.release();
+  }
+
+  // This should be called after the caller notices that the disk thread
+  // rerpots that the piece hash failed so it has a list of the sha1 hash of all
+  // individual blocks that make up the piece, only when this is done should this function be called
+  // if this is done in the opposite direction the it can break the piece relay slot logic
+  //
+  blame_map_t piece_hash_failed(std::size_t piece) {
+
+    auto& download_record = downloading.at(piece);
+
+    auto blame_map = std::move(download_record.blame_map);
 
     auto storage = untrack_download(piece);
 
     storage.release();
 
+    if (!pieces[piece].parole_mode) {
+
+      pieces[piece].parole_mode = true;
+
+      parole_pieces.push_back({piece, std::nullopt});
+
+    } else {
+
+      auto found = std::find_if(parole_pieces.begin(), parole_pieces.end(), [&](const parole_piece& p) { return p.piece == piece; });
+
+      assert (found != parole_pieces.end());
+
+      (*found).delegate.reset();
+
+    }
+
+    pieces[piece].state = piece_state_t::parole;
+
+    return blame_map;
+
+    // return piece peer references data to tarnish the reputation of
+    // the peers responsible for this piece, which helps for isolating
+    // bad peers for eviction when the need arises
+
   }
-
-  void on_hash_failure() {
-
-  }
-
-
-public:
 
   manager_t(std::size_t piece_count)
     : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
@@ -495,7 +573,7 @@ public:
 
   void reclaim_blocks(requests_list_t& );
 
-  void on_block_received(std::size_t piece, std::size_t block_index);
+  void on_block_received(std::size_t piece, std::size_t block_index, peer_ref peer);
 
 };
 
