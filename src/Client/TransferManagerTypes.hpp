@@ -381,9 +381,17 @@ struct manager_t {
 
     if (!storage) return false;
 
-    take_piece(piece);
+    if ( pieces[piece].state == piece_state_t::missing ) /* I dont know if checking if !piece.parole_mode is a better check */ {
 
-    inflight_pieces.push_back(piece);
+      take_piece(piece);
+
+      inflight_pieces.push_back(piece);
+
+    } // if piece is not missing the piece must always be a piece in parole mode but download tracker
+    // for you to be here as a parole piece it means there must be a delegate
+    else {
+      assert(pieces[piece].state = piece_state_t::parole);
+    }
 
     track_download(piece, storage.value());
 
@@ -449,7 +457,6 @@ struct manager_t {
       piece_obj.state = piece_state_t::missing;
 
     }
-
 
     auto storage = untrack_download(piece);
 
