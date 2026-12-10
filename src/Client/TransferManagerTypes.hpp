@@ -5,29 +5,28 @@
 #include <cassert>
 #include <cstdint>
 #include <iterator>
-#include <numbers>
 #include <optional>
 #include <ranges>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 #include <cstddef>
-#include "DynamicBitset.hpp"
 #include <chrono>
 #include "Constants.hpp"
-#include "PeerManagerTypes.hpp"
-#include "slot_pool.hpp"
-
-
-struct peer_ref {
-  // reference to peer spot;
-  void* peer;
-  std::size_t cached_generation;
-};
+#include "DynamicBitset.hpp"
 
 namespace piece {
+
+struct peer_ref {
+
+  void* peer;
+  std::size_t cached_generation;
+
+  bool operator==(const peer_ref& other) const { return peer == other.peer and cached_generation == other.cached_generation; }
+
+};
+
 
 struct request_t {
 
@@ -193,6 +192,14 @@ struct download_t {
   blame_map_t                blame_map {};
   storage_key_t              storage;
 
+  // if block count exceeds 65,535 ( 1GiB at 16KiB per block) counters wraparound, corrupts invariants
+  // and leads to some nasty shit, my implementation though will rejects torrent
+  // that have piece lengths above 16MiB which is at most 1024 blocks so things should
+  // be fine.
+  //
+  std::uint16_t              requested {0};
+  std::uint16_t              received {0};
+
   download_t( std::size_t block_count, storage_key_t storage_ )
   : block_map(block_count, block_state_t::unrequested), blame_map(block_count), storage(std::move(storage_))
   {}
@@ -215,11 +222,19 @@ struct manager_t {
 
   downloads_t               downloading;
 
-  bool is_peer_paroling(peer_ref peer) {
+  const std::size_t         block_count;
 
-    if (parole_pieces.empty()) return false;
+  manager_t(std::size_t piece_count, std::size_t piece_length)
+    : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
+    , block_count( piece_length / bprotocol::constants::block_size )
+  {
 
-    return false;
+    for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
+      pieces[index].rank_pos = index;
+      rank_order[index] = index;
+    }
+
+    rank_heads.push_back(piece_count);
 
   }
 
@@ -359,7 +374,7 @@ struct manager_t {
 
   void track_download(std::size_t piece, storage_key_t& storage) {
 
-    auto [it, inserted] = downloading.try_emplace( piece, piece_count(), std::move(storage) );
+    auto [it, inserted] = downloading.try_emplace( piece, block_count, std::move(storage) );
 
     assert(inserted);
 
@@ -375,27 +390,56 @@ struct manager_t {
 
   }
 
+  // begin download shpuld only be called on missing pieces that has not been taken
+  // for parole pieces: the caller must be sure the piece has not delagate, then try to being
+  // the download if it suceeeds (a storage key is available), then set the delegate
+  // a parole piece with a delegate means said piece is downloading from said delegate
+  // a parole piece with no delegate means no one has been delgated an an ideal peer can take up the
+  // task. all in all for parole pieces delegate assignemnet and download beginning must be an atomic
+  // operation.
+  //
   bool begin_download(std::size_t piece) {
+
+    auto& piece_obj = pieces[piece];
+
+    assert(piece_obj.state == piece_state_t::missing or piece_obj.state == piece_state_t::parole);
 
     auto storage = std::optional<storage_key_t>{}; // place holdder for actual allocation mechanism.
 
     if (!storage) return false;
 
-    if ( pieces[piece].state == piece_state_t::missing ) /* I dont know if checking if !piece.parole_mode is a better check */ {
+    if ( piece_obj.state == piece_state_t::missing ) /* I dont know if checking if !piece.parole_mode is a better check */ {
 
       take_piece(piece);
 
       inflight_pieces.push_back(piece);
 
-    } // if piece is not missing the piece must always be a piece in parole mode but download tracker
-    // for you to be here as a parole piece it means there must be a delegate
-    else {
-      assert(pieces[piece].state = piece_state_t::parole);
     }
+
+    // if piece is not missing the piece must always be a piece in parole mode but download tracker
+    // for you to be here as a parole piece it means there must be a delegate
 
     track_download(piece, storage.value());
 
+    piece_obj.state = piece_state_t::inflight;
+
     return true;
+  }
+
+  bool begin_parole_download(parole_piece& ppiece, peer_ref delegate) {
+
+    auto& piece_obj = pieces[ppiece.piece];
+
+    assert(piece_obj.parole_mode == true and piece_obj.state == piece_state_t::parole);
+
+    bool storage_secured = begin_download(ppiece.piece);
+
+    if (!storage_secured) return false;
+
+    ppiece.delegate = delegate;
+
+    return true;
+
   }
 
   void begin_hashing(std::size_t piece) {
@@ -504,19 +548,6 @@ struct manager_t {
 
   }
 
-  manager_t(std::size_t piece_count)
-    : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
-  {
-
-    for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
-      pieces[index].rank_pos = index;
-      rank_order[index] = index;
-    }
-
-    rank_heads.push_back(piece_count);
-
-  }
-
   std::size_t piece_count() const {
 
     return pieces.size();
@@ -556,7 +587,7 @@ struct manager_t {
 
     peer_status_t peer;
 
-    if ( bitfield.has_bits_not_in(local_bitfield) ) peer.interesting = true;
+    if ( is_interesting(bitfield) ) peer.interesting = true;
 
     if ( bitfield.all()) peer.seeding = true;
 
@@ -574,9 +605,13 @@ struct manager_t {
 
   }
 
-  void assign_blocks( DynamicBitset& peer_bitfield, requests_list_t& peer_queue, std::size_t link_capacity ) {
+  bool is_interesting(const DynamicBitset& bitfield) const {
+
+    return bitfield.has_bits_not_in(local_bitfield);
 
   }
+
+  void assign_blocks( DynamicBitset& peer_bitfield, requests_list_t& peer_queue, std::size_t link_capacity, peer_ref peer );
 
   void reclaim_blocks(requests_list_t& );
 

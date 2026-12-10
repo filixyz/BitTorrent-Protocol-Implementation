@@ -40,6 +40,8 @@ namespace bprotocol::constants {
   // This value should never be altered.
   inline constexpr std::size_t min_piece_size_exponent = 14;
 
+  inline constexpr std::uint64_t block_size = std::uint64_t{1} << min_piece_size_exponent;
+
   consteval std::size_t max_block_limit () {
     return std::uint64_t{1} << (max_piece_size_exponent - min_piece_size_exponent);
   }
