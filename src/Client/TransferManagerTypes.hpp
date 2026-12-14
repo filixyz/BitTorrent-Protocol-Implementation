@@ -241,7 +241,6 @@ struct manager_t {
 
   }
 
-
   std::size_t length_of(std::size_t piece) const {
 
     return (piece < pieces.size() - 1) ? piece_length : total_length - (piece * piece_length);
@@ -256,11 +255,13 @@ struct manager_t {
 
   std::size_t block_len(std::size_t piece, std::size_t offset) const {
 
-    const std::size_t saturated_len = offset * bprotocol::constants::block_size;
+    const std::size_t block_start = offset * bprotocol::constants::block_size;
 
     const std::size_t piece_len = length_of(piece);
 
-    return saturated_len > piece_len ? saturated_len - piece_len : bprotocol::constants::block_size;
+    assert (block_start < piece_len);
+
+    return std::min( bprotocol::constants::block_size, piece_len - block_start );
 
   }
 
