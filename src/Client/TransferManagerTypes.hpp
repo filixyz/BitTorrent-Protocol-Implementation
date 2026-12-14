@@ -58,9 +58,15 @@ public:
 
   requests_list_t() { request_list.reserve(bprotocol::constants::max_block_limit() / 4); }
 
+  bool has_capacity() const {
+
+    return request_list.size() < bprotocol::constants::max_block_limit();
+
+  }
+
   bool push_block_request ( std::uint32_t piece, std::uint32_t block ) {
 
-    if ( request_list.size() >= bprotocol::constants::max_block_limit() ) return false;
+    if ( !has_capacity() ) return false;
 
     request_list.emplace_back(piece, block);
 
@@ -199,8 +205,8 @@ struct download_t {
   // that have piece lengths above 16MiB which is at most 1024 blocks so things should
   // be fine.
   //
-  std::uint16_t              requested {0};
-  std::uint16_t              received {0};
+  std::uint16_t              current_block {0};
+  std::uint16_t              recvd_blocks  {0};
 
   download_t( std::size_t block_count, storage_key_t storage_ )
   : block_map(block_count, block_state_t::unrequested), blame_map(block_count), storage(std::move(storage_))
@@ -253,9 +259,15 @@ struct manager_t {
 
   }
 
-  std::size_t block_len(std::size_t piece, std::size_t offset) const {
+  std::size_t block_byte_start(std::size_t offset) const {
 
-    const std::size_t block_start = offset * bprotocol::constants::block_size;
+    return offset * bprotocol::constants::block_size;
+
+  }
+
+  std::size_t block_byte_len(std::size_t piece, std::size_t offset) const {
+
+    const std::size_t block_start = block_byte_start(offset);
 
     const std::size_t piece_len = length_of(piece);
 
@@ -638,7 +650,69 @@ struct manager_t {
 
   }
 
-  void assign_blocks( DynamicBitset& peer_bitfield, requests_list_t& peer_queue, std::size_t link_capacity, peer_ref peer );
+  std::size_t assign_blocks( DynamicBitset& bitfield, requests_list_t& queue, const std::size_t link_limit, peer_ref peer) {
+
+    std::size_t total_assigned = 0;
+
+    auto pull_to_queue = [&](std::size_t piece, requests_list_t& queue) -> std::size_t {
+
+      auto& tracker = downloading.at(piece);
+
+      auto link_capacity = link_limit - total_assigned;
+
+      std::size_t assigned = 0;
+
+      while ( (tracker.current_block < tracker.block_map.size()) && link_capacity && queue.has_capacity() ) {
+
+        queue.push_block_request(piece, tracker.current_block);
+
+        tracker.block_map[tracker.current_block] = block_state_t::requested;
+
+        tracker.blame_map[tracker.current_block] = peer;
+
+        --link_capacity;  ++tracker.current_block;  ++assigned;
+
+      }
+
+      return assigned;
+
+    };
+
+    auto link_queue_exhausted = [&]() {
+
+      return (total_assigned == link_limit) or !queue.has_capacity();
+
+    };
+
+    bool parolled = false;
+
+    for (std::size_t pos{0}; pos < parole_pieces.size(); ++pos) {
+
+      auto& ppiece = parole_pieces[pos];
+
+      if (ppiece.delegate && ppiece.delegate != peer) continue;
+
+      if (!bitfield.test(ppiece.piece)) continue;
+
+      // only fails if there is no available piece storage to store downloads at the time
+      //
+      bool allocated_hence_tracking = begin_parole_download(ppiece, peer);
+
+      if (!allocated_hence_tracking) return total_assigned;
+
+      total_assigned += pull_to_queue(ppiece.piece, queue);
+
+      if ( link_queue_exhausted() ) return total_assigned;
+
+    }
+
+    if (parolled) return total_assigned;
+
+    // then inflight
+
+    // then missing pieces to be taken for download
+
+  }
 
   void reclaim_blocks(requests_list_t& );
 
