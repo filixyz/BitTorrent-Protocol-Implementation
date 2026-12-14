@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
 #include <iterator>
 #include <optional>
 #include <ranges>
@@ -15,6 +16,7 @@
 #include <chrono>
 #include "Constants.hpp"
 #include "DynamicBitset.hpp"
+#include "utils.hpp"
 
 namespace piece {
 
@@ -222,11 +224,12 @@ struct manager_t {
 
   downloads_t               downloading;
 
-  const std::size_t         block_count;
+  const std::size_t         piece_length;
+  const std::size_t         total_length;
 
-  manager_t(std::size_t piece_count, std::size_t piece_length)
+  manager_t(std::size_t piece_count, std::size_t piece_length_, std::size_t file_size)
     : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
-    , block_count( piece_length / bprotocol::constants::block_size )
+    , piece_length(piece_length_), total_length(file_size)
   {
 
     for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
@@ -235,6 +238,29 @@ struct manager_t {
     }
 
     rank_heads.push_back(piece_count);
+
+  }
+
+
+  std::size_t length_of(std::size_t piece) const {
+
+    return (piece < pieces.size() - 1) ? piece_length : total_length - (piece * piece_length);
+
+  }
+
+  std::size_t blocks_in(std::size_t piece) const {
+
+    return utils::ceil_div( length_of(piece) , bprotocol::constants::block_size );
+
+  }
+
+  std::size_t block_len(std::size_t piece, std::size_t offset) const {
+
+    const std::size_t saturated_len = offset * bprotocol::constants::block_size;
+
+    const std::size_t piece_len = length_of(piece);
+
+    return saturated_len > piece_len ? saturated_len - piece_len : bprotocol::constants::block_size;
 
   }
 
@@ -374,7 +400,7 @@ struct manager_t {
 
   void track_download(std::size_t piece, storage_key_t& storage) {
 
-    auto [it, inserted] = downloading.try_emplace( piece, block_count, std::move(storage) );
+    auto [it, inserted] = downloading.try_emplace( piece, blocks_in(piece), std::move(storage) );
 
     assert(inserted);
 

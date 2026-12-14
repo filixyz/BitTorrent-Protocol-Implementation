@@ -1,0 +1,10 @@
+troubleshoot
+advanced option
+cmd command prompt
+bootrec /fixmbr
+bootrec /fixboot
+bootrec scanos
+bootrec /rebuildbcd
+bootsect /nt60 sys
+bootrec /fixboot 
+chkdsk c: /f /r
