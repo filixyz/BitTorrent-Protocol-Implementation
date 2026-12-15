@@ -652,7 +652,7 @@ struct manager_t {
 
   std::size_t assign_blocks( DynamicBitset& bitfield, requests_list_t& queue, const std::size_t link_limit, peer_ref peer) {
 
-    std::size_t total_assigned = 0;
+    std::size_t total_assigned {0};
 
     auto pull_to_queue = [&](std::size_t piece, requests_list_t& queue) -> std::size_t {
 
@@ -678,35 +678,41 @@ struct manager_t {
 
     };
 
-    auto link_queue_exhausted = [&]() {
+    auto link_queue_exhausted = [&] {
 
       return (total_assigned == link_limit) or !queue.has_capacity();
 
     };
 
-    bool parolled = false;
+    { // parole assigner
 
-    for (std::size_t pos{0}; pos < parole_pieces.size(); ++pos) {
+      bool parolling {false};
 
-      auto& ppiece = parole_pieces[pos];
+      for (auto& ppiece : parole_pieces) {
 
-      if (ppiece.delegate && ppiece.delegate != peer) continue;
+        if (!ppiece.delegate && bitfield.test(ppiece.piece)) {
 
-      if (!bitfield.test(ppiece.piece)) continue;
+          bool allocated_hence_tracking = begin_parole_download(ppiece, peer);
 
-      // only fails if there is no available piece storage to store downloads at the time
-      //
-      bool allocated_hence_tracking = begin_parole_download(ppiece, peer);
+          if (!allocated_hence_tracking) return total_assigned;
 
-      if (!allocated_hence_tracking) return total_assigned;
+        }
 
-      total_assigned += pull_to_queue(ppiece.piece, queue);
+        if (ppiece.delegate == peer) {
 
-      if ( link_queue_exhausted() ) return total_assigned;
+          total_assigned += pull_to_queue(ppiece.piece, queue);
+
+          parolling = true;
+
+        }
+
+        if ( link_queue_exhausted() ) return total_assigned;
+
+      }
+
+      if ( parolling ) return total_assigned;
 
     }
-
-    if (parolled) return total_assigned;
 
     // then inflight
 
