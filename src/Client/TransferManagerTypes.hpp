@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <iterator>
 #include <optional>
+#include <random>
 #include <ranges>
 #include <type_traits>
 #include <unordered_map>
@@ -205,7 +206,7 @@ struct download_t {
   // that have piece lengths above 16MiB which is at most 1024 blocks so things should
   // be fine.
   //
-  std::uint16_t              current_block {0};
+  std::uint16_t              reqsd_blocks  {0};
   std::uint16_t              recvd_blocks  {0};
 
   download_t( std::size_t block_count, storage_key_t storage_ )
@@ -232,6 +233,8 @@ struct manager_t {
 
   const std::size_t         piece_length;
   const std::size_t         total_length;
+
+  std::mt19937 gen { std::random_device{}() };
 
   manager_t(std::size_t piece_count, std::size_t piece_length_, std::size_t file_size)
     : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
@@ -287,7 +290,7 @@ struct manager_t {
   // thats UB fam, correct usage: check partition_exists(piece) first
   // and then use that knowledge to shoot yourself in the foot if you want
   //
-  bool partition_nonempty(std::size_t current_index) {
+  std::size_t partition_size(std::size_t current_index) {
 
     return rank_heads[current_index + 1] - rank_heads[current_index];
 
@@ -658,21 +661,27 @@ struct manager_t {
 
       auto& tracker = downloading.at(piece);
 
-      auto link_capacity = link_limit - total_assigned;
-
       std::size_t assigned = 0;
 
-      while ( (tracker.current_block < tracker.block_map.size()) && link_capacity && queue.has_capacity() ) {
+      if (tracker.reqsd_blocks == tracker.block_map.size()) return assigned;
 
-        queue.push_block_request(piece, tracker.current_block);
+      auto link_capacity = link_limit - total_assigned;
 
-        tracker.block_map[tracker.current_block] = block_state_t::requested;
+      for ( std::size_t pos{0} ;(pos < tracker.block_map.size()) && link_capacity && queue.has_capacity(); ++pos ) {
 
-        tracker.blame_map[tracker.current_block] = peer;
+        if (tracker.block_map[pos] != block_state_t::unrequested) continue;
 
-        --link_capacity;  ++tracker.current_block;  ++assigned;
+        queue.push_block_request(piece, pos);
+
+        tracker.block_map[pos] = block_state_t::requested;
+
+        tracker.blame_map[pos] = peer;
+
+        --link_capacity; ++assigned;
 
       }
+
+      tracker.reqsd_blocks += assigned;
 
       return assigned;
 
@@ -684,21 +693,19 @@ struct manager_t {
 
     };
 
-
-
     bool parolling {false};
 
-    for (auto& ppiece : parole_pieces) {
+    for (bool download_resources_available {true}; auto& ppiece : parole_pieces) {
 
-      if (!ppiece.delegate && bitfield.test(ppiece.piece)) {
+      if (!ppiece.delegate && bitfield.test(ppiece.piece) && download_resources_available) {
 
-        bool allocated_hence_tracking = begin_parole_download(ppiece, peer);
+        if ( link_queue_exhausted() ) return total_assigned;
 
-        if (!allocated_hence_tracking) return total_assigned;
+        download_resources_available = begin_parole_download(ppiece, peer);
 
       }
 
-      if (ppiece.delegate == peer) {
+      if ( ppiece.delegate == peer ) {
 
         total_assigned += pull_to_queue(ppiece.piece, queue);
 
@@ -711,7 +718,6 @@ struct manager_t {
     }
 
     if ( parolling ) return total_assigned;
-
 
     // then inflight
 
@@ -727,7 +733,58 @@ struct manager_t {
 
     // then missing pieces to be taken for download
 
+    auto pstv_rand_below = [&](std::size_t limit) -> std::size_t {
 
+      // saturating sub returns 0 if subtraction woulld had lead to wraparound whether or not that is a bug
+      // is for the gods to decide.
+      //
+      return std::uniform_int_distribution<std::size_t>{std::size_t(0), utils::saturating_sub(limit, 1)}(gen);
+
+    };
+
+    for ( std::size_t rank {rank_partitions::seed_space_index}; partition_exists(rank); ++rank ) {
+
+      std::size_t size = partition_size(rank);
+
+      if (!size) continue;
+
+      // if we are here that means torrent has not concluded and there's something we can take to download
+
+      std::size_t unit{0};
+      std::size_t offset = pstv_rand_below(size);
+
+      while ( unit < size ) {
+
+        std::size_t piece = rank_order[ (offset + rank_heads[rank] + unit) % size  ];
+
+        if ( !bitfield.test(piece) ) {  ++unit;  continue;  }
+
+        // peer has thie piece if here is reached.
+
+        if ( link_queue_exhausted() ) return total_assigned;
+
+        bool storage_available = begin_download(piece);
+
+        if ( !storage_available ) return total_assigned;
+
+        // if we reach here that means peer still has link capacity, its queue has space for request to be pushed on
+        // and the resoueces required for the download has been secured (piece storage and tracking mechanims)
+
+        total_assigned += pull_to_queue(piece, queue);
+
+        if ( link_queue_exhausted() ) return total_assigned;
+
+        // set a new rand_start, since we've successfully set a piece for download, to increase rarest first selection randomness.
+
+        unit = 0;
+        size = partition_size(size);
+        offset = pstv_rand_below(size);
+
+      }
+
+    }
+
+    return total_assigned;
 
   }
 
