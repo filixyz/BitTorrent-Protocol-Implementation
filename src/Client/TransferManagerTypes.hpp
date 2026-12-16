@@ -742,7 +742,12 @@ struct manager_t {
 
     };
 
-    for ( std::size_t rank {rank_partitions::seed_space_index}; partition_exists(rank); ++rank ) {
+    // This optimization is only valid if the invariant: seeders in any form (at swarm entry or transiently while in swarm)
+    // does not contribute to pieces availability, only if this invariant is kept. If this does not hold bad shits can happen
+    //
+    std::size_t start_rank = rank_partitions::seed_space_index + (bitfield.all() ? 0 : 1);
+
+    for ( std::size_t rank { start_rank }; partition_exists(rank); ++rank ) {
 
       std::size_t size = partition_size(rank);
 
@@ -751,11 +756,11 @@ struct manager_t {
       // if we are here that means torrent has not concluded and there's something we can take to download
 
       std::size_t unit{0};
-      std::size_t offset = pstv_rand_below(size);
+      std::size_t start = pstv_rand_below(size);
 
       while ( unit < size ) {
 
-        std::size_t piece = rank_order[ (offset + rank_heads[rank] + unit) % size  ];
+        std::size_t piece = rank_order[  rank_heads[rank] + ( (start + unit) % size ) ];
 
         if ( !bitfield.test(piece) ) {  ++unit;  continue;  }
 
@@ -777,8 +782,8 @@ struct manager_t {
         // set a new rand_start, since we've successfully set a piece for download, to increase rarest first selection randomness.
 
         unit = 0;
-        size = partition_size(size);
-        offset = pstv_rand_below(size);
+        size = partition_size(rank);
+        start = pstv_rand_below(size);
 
       }
 
