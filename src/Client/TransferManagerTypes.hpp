@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <iterator>
+#include <numbers>
 #include <optional>
 #include <random>
 #include <ranges>
@@ -802,7 +803,7 @@ struct manager_t {
 
   }
 
-  void reclaim_blocks( requests_list_t& queue ) {
+  void reclaim_blocks( requests_list_t& queue, peer_ref peer ) {
 
     // (1) It should be remembered that only blocks that thier request have been sent but not recieved
     // either at the transport layer (tcp) or presentation layer (unsent requests in request_list_t)
@@ -820,7 +821,7 @@ struct manager_t {
 
       std::size_t current = list.front().piece_index;
 
-      std::size_t reclaims = 0;
+      std::uint16_t reclaims = 0;
 
       auto found = downloading.find(current);
 
@@ -859,6 +860,32 @@ struct manager_t {
       l_t_reqsd_blocks -= ( assert(reclaims <= (l_t_reqsd_blocks)), reclaims );
 
       if ( l_t_reqsd_blocks == 0 ) abort_download(current);
+
+    }
+
+    // Scenario peer is a delegate of a parole piece, piece is made of 10 blocks and all 10 has been assigned the peers queue,
+    // meaning tracker reqst_count is 10, 3 has been successfully responsed by the remote peer and now for some some reason
+    // download needs to be aborted, requests in the queu consists of 7 requests (sent and unsent) and after going through
+    // the reclaimation process of subtracting the 7 request present in queue from the pieces trackers 10 reqst_count
+    // request_count stays lock permanatly at 3 and can never go lower than that since the 3 requested blocks has already been
+    // satisfied. parole piece is never aborted although the only piece delagted to service it is no longer avaolable
+    // if it was a normal piece it will be right not to abort since another prompting as ready piece can continue to supply
+    // pieces from where its college stopped, that is why we need the peer_ref parameter to check if the peer is a delegate we
+    // are reclaiming, which should prompt us to believe said peer is as good as dead (possibly forever) and not aborting it's
+    // download specifically could lead to thaat piece remaining in limbo forever.
+    //
+    for (auto& parole : parole_pieces) {
+
+      // peer needs to be aborted in an uncompleted piece even if some blocks has been serviced
+      // comppleted parole piece that are hashing should not be touched, also it should be asserted
+      // that pieces in this situation cannot be missing (an unpicked normal piece), completed, nor in parole
+      // the only possible  valid states for pieces that find themselves here are hashing and inflight.
+      //
+      auto& piece_obj = pieces[parole.piece];
+
+      assert( piece_obj.state == piece_state_t::inflight or piece_obj.state == piece_state_t::hashing );
+
+      if (parole.delegate == peer and piece_obj.state == piece_state_t::inflight) abort_download(parole.piece);
 
     }
 
