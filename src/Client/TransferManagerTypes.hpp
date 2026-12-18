@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
-#include <filesystem>
 #include <iterator>
 #include <optional>
 #include <random>
@@ -30,7 +29,6 @@ struct peer_ref {
 
 };
 
-
 struct request_t {
 
   std::uint32_t piece_index;
@@ -46,12 +44,22 @@ struct request_t {
 
 };
 
+class manager_t;
+
 class requests_list_t {
 
   static_assert(sizeof(request_t) == 16 and  std::is_trivially_copyable_v<request_t>);
 
+  friend manager_t;
+
   std::size_t sent_count {0};
   std::vector<request_t> request_list;
+
+  void reset() {
+
+    request_list.clear();  sent_count = 0;
+
+  }
 
 public:
 
@@ -85,6 +93,7 @@ public:
   // while (unsent_requests_exist()) {
   //    auto request = get_head_request();
   //    // dispatch or do whatever here
+  //    mark_head_sent();
   // }
   //
   // if get_head_request() is invoked and non exists, or
@@ -290,7 +299,7 @@ struct manager_t {
   // thats UB fam, correct usage: check partition_exists(piece) first
   // and then use that knowledge to shoot yourself in the foot if you want
   //
-  std::size_t partition_size(std::size_t current_index) {
+  std::size_t partition_size(std::size_t current_index) const {
 
     return rank_heads[current_index + 1] - rank_heads[current_index];
 
@@ -793,7 +802,69 @@ struct manager_t {
 
   }
 
-  void reclaim_blocks(requests_list_t& );
+  void reclaim_blocks( requests_list_t& queue ) {
+
+    // (1) It should be remembered that only blocks that thier request have been sent but not recieved
+    // either at the transport layer (tcp) or presentation layer (unsent requests in request_list_t)
+    // can be found in the queue. And a block is only ever assigned to 1 peer at a time, this those not mean
+    // that two peers which might have had exlusive delagation to the same block in time, might not respond
+    // with the same block.
+    //
+    // i am writing the context of request_list_t policy to guide me on how to reclaim blocks from it structure
+    // in a fashion that ensures piece::manager_t policies are kept and enforced.
+    //
+
+    auto& list = queue.request_list;
+
+    if (!list.empty()) { // get what needs to be reclaimed here
+
+      std::size_t current = list.front().piece_index;
+
+      std::size_t reclaims = 0;
+
+      auto found = downloading.find(current);
+
+      download_t* tracker = ( assert(found != downloading.end()), &(*found).second );
+
+      for (auto& request : list) {
+
+        if (auto& t_reqsd_blocks = (*tracker).reqsd_blocks ;request.piece_index != current) {
+
+          ( assert(reclaims <= (t_reqsd_blocks)), t_reqsd_blocks -= reclaims);
+
+          if ( t_reqsd_blocks == 0) abort_download(current);
+
+          reclaims = 0;
+
+          current = request.piece_index;
+
+          found = downloading.find(current);
+
+          tracker = ( assert(found != downloading.end()), &(*found).second );
+
+        }
+
+        auto& block = (*tracker).block_map[static_cast<std::size_t>(request.block_index)];
+
+        block = ( assert(block == block_state_t::requested), block_state_t::unrequested );
+
+        ++reclaims;
+
+      }
+
+      // abort the last piece tracker if situation dictates so, since the loop never gives it a chance to be checked
+
+      auto& l_t_reqsd_blocks = (*tracker).reqsd_blocks;
+
+      l_t_reqsd_blocks -= ( assert(reclaims <= (l_t_reqsd_blocks)), reclaims );
+
+      if ( l_t_reqsd_blocks == 0 ) abort_download(current);
+
+    }
+
+    queue.reset(); // cleanse queue.
+
+  }
 
   void on_block_received(std::size_t piece, std::size_t block_index, peer_ref peer);
 
