@@ -23,8 +23,8 @@ namespace piece {
 
 struct peer_ref {
 
-  void* peer;
-  std::size_t cached_generation;
+  void* peer {nullptr};
+  std::size_t cached_generation {0};
 
   bool operator==(const peer_ref& other) const { return peer == other.peer and cached_generation == other.cached_generation; }
 
@@ -45,7 +45,9 @@ struct request_t {
 
 };
 
-class manager_t;
+struct manager_t;
+
+using rtt_duration = std::chrono::microseconds;
 
 class requests_list_t {
 
@@ -63,8 +65,6 @@ class requests_list_t {
   }
 
 public:
-
-  using rtt_duration = std::chrono::microseconds;
 
   requests_list_t() { request_list.reserve(bprotocol::constants::max_block_limit() / 4); }
 
@@ -667,7 +667,7 @@ struct manager_t {
 
     std::size_t total_assigned {0};
 
-    auto pull_to_queue = [&](std::size_t piece, requests_list_t& queue) -> std::size_t {
+    auto pull_to_queue = [&](std::uint32_t piece) -> std::size_t {
 
       auto& tracker = downloading.at(piece);
 
@@ -677,7 +677,7 @@ struct manager_t {
 
       auto link_capacity = link_limit - total_assigned;
 
-      for ( std::size_t pos{0} ;(pos < tracker.block_map.size()) && link_capacity && queue.has_capacity(); ++pos ) {
+      for ( std::uint32_t pos{0} ;(pos < tracker.block_map.size()) && link_capacity && queue.has_capacity(); ++pos ) {
 
         if (tracker.block_map[pos] != block_state_t::unrequested) continue;
 
@@ -691,7 +691,7 @@ struct manager_t {
 
       }
 
-      tracker.reqsd_blocks += assigned;
+      tracker.reqsd_blocks += static_cast<std::uint16_t>( assigned );
 
       return assigned;
 
@@ -717,7 +717,7 @@ struct manager_t {
 
       if ( ppiece.delegate == peer ) {
 
-        total_assigned += pull_to_queue(ppiece.piece, queue);
+        total_assigned += pull_to_queue(ppiece.piece);
 
         parolling = true;
 
@@ -735,7 +735,7 @@ struct manager_t {
 
       if ( !bitfield.test(piece) ) continue;
 
-      total_assigned += pull_to_queue(piece, queue);
+      total_assigned += pull_to_queue(piece);
 
       if ( link_queue_exhausted() ) return total_assigned;
 
@@ -785,7 +785,7 @@ struct manager_t {
         // if we reach here that means peer still has link capacity, its queue has space for request to be pushed on
         // and the resoueces required for the download has been secured (piece storage and tracking mechanims)
 
-        total_assigned += pull_to_queue(piece, queue);
+        total_assigned += pull_to_queue(piece);
 
         if ( link_queue_exhausted() ) return total_assigned;
 
@@ -847,7 +847,11 @@ struct manager_t {
 
         auto& block = (*tracker).block_map[static_cast<std::size_t>(request.block_index)];
 
+        auto& blame = (*tracker).blame_map[static_cast<std::size_t>(request.block_index)];
+
         block = ( assert(block == block_state_t::requested), block_state_t::unrequested );
+
+        blame = ( assert(blame == peer), peer_ref{} ); // can break in endgame mode
 
         ++reclaims;
 
@@ -898,7 +902,34 @@ struct manager_t {
 
   }
 
-  void on_block_received(std::size_t piece, std::size_t block_index, peer_ref peer);
+  std::optional<rtt_duration> on_block_received(std::uint32_t piece, std::uint32_t block, peer_ref peer, requests_list_t& queue) {
+
+    auto rtt = queue.pop_received_block(piece, block);
+
+    // This is a late response from a peer that has had its former delagted blocks reclaimed
+    // or a peer that is for some reason responding with what was not asked.
+    //
+    if (!rtt) return std::nullopt;
+
+    auto found = downloading.find(piece);
+
+    download_t& tracker = ( assert(found != downloading.end()), (*found).second );
+
+    assert(tracker.block_map[block] == block_state_t::requested); // this can break if endgame is implemented
+    // but normally every block registered in a peers queue should have its state requested, until reclaimation
+    // which pop_recieved_block will infer by returning a nulled rtt, prompting us to return early.
+
+    assert( tracker.blame_map[block] == peer ); // can also break if endgame is imeplemented
+
+    tracker.block_map[block] = block_state_t::received;
+
+    tracker.recvd_blocks++;
+
+    if (tracker.recvd_blocks == tracker.block_map.size()) begin_hashing(piece);
+
+    return rtt;
+
+  }
 
 };
 
