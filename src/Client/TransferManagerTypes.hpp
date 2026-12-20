@@ -244,7 +244,7 @@ struct manager_t {
   const std::size_t         piece_length;
   const std::size_t         total_length;
 
-  std::mt19937 gen { std::random_device{}() };
+  std::minstd_rand gen { std::random_device{}() };
 
   manager_t(std::size_t piece_count, std::size_t piece_length_, std::size_t file_size)
     : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
