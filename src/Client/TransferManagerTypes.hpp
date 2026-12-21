@@ -5,7 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <iterator>
-#include <numbers>
+#include <memory>
 #include <optional>
 #include <random>
 #include <ranges>
@@ -18,6 +18,7 @@
 #include "Constants.hpp"
 #include "DynamicBitset.hpp"
 #include "utils.hpp"
+#include "spsc_queue.hpp"
 
 namespace piece {
 
@@ -933,7 +934,21 @@ struct manager_t {
 
 };
 
-struct relay_pool {
+struct assembler {
+
+  // allocated slab pool
+  // generation counter for each point to invalidate storage keys
+  // bitfield to validate storage key reentry
+  // beamable spsc queue for hashing requests
+  // beamable spsc queue for hash responses
+
+  std::unique_ptr<std::byte[]> slab {};
+
+  assembler();
+  void acquire();
+  void release();
+  void write_block();
+  void dispatch_hash();
 
 };
 
