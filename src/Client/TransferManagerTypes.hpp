@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -19,6 +20,7 @@
 #include "DynamicBitset.hpp"
 #include "utils.hpp"
 #include "spsc_queue.hpp"
+#include "ThreadMessageTypes.hpp"
 
 namespace piece {
 
@@ -150,12 +152,140 @@ public:
 
 struct storage_key_t {
 
-  // pool reference
-  // slot key
+  std::size_t   key {};
+  std::uint32_t cached_gen {};
 
   void dispatch_hash() {}
 
   void release() {}
+
+};
+
+struct assembler {
+
+  static std::size_t slot_count ( std::uint64_t piece_length ) {
+
+    return bprotocol::constants::max_assembler_allocation_budget_in_bytes / piece_length;
+
+  }
+
+  std::span<std::byte> get_slot (std::size_t slot) {
+
+    assert( slot < slot_count(piece_length) );
+
+    auto start_byte = slot * piece_length;
+
+    std::byte* ptr = slab.get() + start_byte;
+
+    return { ptr, piece_length };
+
+  }
+
+  std::unique_ptr<std::byte[]>  slab          { nullptr };
+  std::vector<std::uint32_t>    generations   {};
+  std::vector<std::size_t>      freelist      {};
+  const std::uint32_t           piece_length  {};
+  hash_reqt_channel_t&          hash_channel;
+  DynamicBitset                 reserved;
+
+  static std::size_t invariant_asserting_slot_count(std::size_t piece_length) {
+
+    assert(
+      piece_length != 0 &&
+      piece_length <= bprotocol::constants::max_assembler_allocation_budget_in_bytes  &&      // at leas one slot
+      slot_count(piece_length) <= bprotocol::constants::piece_channels_limit                  // fits the channel
+    );
+
+    return slot_count(piece_length);
+
+  }
+
+  assembler (std::uint32_t piece_length_, hash_reqt_channel_t& channel)
+
+    : piece_length(piece_length_), hash_channel(channel), reserved(invariant_asserting_slot_count(piece_length))
+
+  {
+
+    slab = std::make_unique_for_overwrite<std::byte[]>( bprotocol::constants::max_assembler_allocation_budget_in_bytes );
+
+    const std::size_t slots = slot_count(piece_length);
+
+    generations.resize( slots, std::uint32_t{0} );
+
+    freelist.reserve( slots );
+
+    for (std::size_t slot{0}; slot < slots; ++slot ) freelist.push_back(slot);
+
+  }
+
+  std::optional<storage_key_t> acquire() {
+
+    if (freelist.empty()) return std::nullopt;
+
+    auto slot_id = freelist.back();
+
+    storage_key_t slot  { slot_id, generations[ slot_id ] };
+
+    reserved.set( slot_id );
+
+    freelist.pop_back();
+
+    return slot;
+
+  }
+
+  void release(const storage_key_t& slot) {
+
+    if ( slot.cached_gen != generations[slot.key] ) return;
+
+    assert( reserved.test(slot.key) );
+
+    ++generations[slot.key];
+
+    freelist.push_back(slot.key);
+
+    reserved.reset(slot.key);
+
+  }
+
+  void write_block(const storage_key_t& slot, std::size_t block, std::span<const std::byte> raw_data) {
+
+    if ( slot.cached_gen != generations[slot.key] ) return;
+
+    assert( raw_data.size_bytes() <= bprotocol::constants::block_size );
+
+    assert( reserved.test(slot.key) );
+
+    auto start_byte = block * bprotocol::constants::block_size;
+
+    assert( start_byte + raw_data.size_bytes() <= piece_length);
+
+    auto raw_block = get_slot(slot.key).subspan(start_byte, raw_data.size_bytes());
+
+    std::ranges::copy(raw_data, raw_block.begin());
+
+
+  }
+
+  void dispatch_hash(const storage_key_t& slot, std::uint32_t piece, std::uint32_t length, bool parole) {
+
+    if ( slot.cached_gen != generations[slot.key] ) return;
+
+    assert( reserved.test(slot.key) );
+
+    assert(length <= piece_length);
+
+    auto raw_piece = get_slot(slot.key).subspan(0, length);
+
+    hash_wrt_request_t new_request { piece, raw_piece, parole };
+
+    [[maybe_unused]] auto pushed = hash_channel.queue.push(new_request);
+
+    assert(pushed);
+
+    hash_channel.consumer.send();
+
+  }
 
 };
 
@@ -245,11 +375,13 @@ struct manager_t {
   const std::size_t         piece_length;
   const std::size_t         total_length;
 
+  assembler&                pool;
+
   std::minstd_rand gen { std::random_device{}() };
 
-  manager_t(std::size_t piece_count, std::size_t piece_length_, std::size_t file_size)
+  manager_t(std::size_t piece_count, std::size_t piece_length_, std::size_t file_size, assembler& pool_)
     : local_bitfield(piece_count), pieces(piece_count), rank_order(piece_count), rank_heads( rank_partitions::static_count )
-    , piece_length(piece_length_), total_length(file_size)
+    , piece_length(piece_length_), total_length(file_size), pool(pool_)
   {
 
     for (std::size_t index : std::views::iota(std::size_t{0}, piece_count)) {
@@ -457,7 +589,7 @@ struct manager_t {
 
     assert(piece_obj.state == piece_state_t::missing or piece_obj.state == piece_state_t::parole);
 
-    auto storage = std::optional<storage_key_t>{}; // place holdder for actual allocation mechanism.
+    auto storage = pool.acquire();
 
     if (!storage) return false;
 
@@ -505,7 +637,7 @@ struct manager_t {
 
     auto& storage = downloading.at(piece).storage;
 
-    storage.dispatch_hash();
+    pool.dispatch_hash(storage, piece, length_of(piece), false);
 
   }
 
@@ -527,7 +659,7 @@ struct manager_t {
 
     auto storage = untrack_download(piece);
 
-    storage.release();
+    pool.release(storage);
 
     local_bitfield.set(piece);
 
@@ -557,7 +689,7 @@ struct manager_t {
 
     auto storage = untrack_download(piece);
 
-    storage.release();
+    pool.release(storage);
   }
 
   // This should be called after the caller notices that the disk thread
@@ -573,7 +705,7 @@ struct manager_t {
 
     auto storage = untrack_download(piece);
 
-    storage.release();
+    pool.release(storage);
 
     if (!pieces[piece].parole_mode) {
 
@@ -903,7 +1035,7 @@ struct manager_t {
 
   }
 
-  std::optional<rtt_duration> on_block_received(std::uint32_t piece, std::uint32_t block, peer_ref peer, requests_list_t& queue) {
+  std::optional<rtt_duration> on_block_received(std::uint32_t piece, std::uint32_t block, std::span<const std::byte> payload, peer_ref peer, requests_list_t& queue) {
 
     auto rtt = queue.pop_received_block(piece, block);
 
@@ -922,6 +1054,10 @@ struct manager_t {
 
     assert( tracker.blame_map[block] == peer ); // can also break if endgame is imeplemented
 
+    assert( payload.size_bytes() == block_byte_len(piece, block) );
+
+    pool.write_block(tracker.storage, block, payload);
+
     tracker.block_map[block] = block_state_t::received;
 
     tracker.recvd_blocks++;
@@ -931,24 +1067,6 @@ struct manager_t {
     return rtt;
 
   }
-
-};
-
-struct assembler {
-
-  // allocated slab pool
-  // generation counter for each point to invalidate storage keys
-  // bitfield to validate storage key reentry
-  // beamable spsc queue for hashing requests
-  // beamable spsc queue for hash responses
-
-  std::unique_ptr<std::byte[]> slab {};
-
-  assembler();
-  void acquire();
-  void release();
-  void write_block();
-  void dispatch_hash();
 
 };
 

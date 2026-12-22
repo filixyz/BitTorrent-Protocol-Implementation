@@ -1,9 +1,14 @@
 #pragma once
 #include "spsc_queue.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <ev++.h>
 #include <array>
 #include <optional>
+#include <span>
+#include <vector>
+#include "Constants.hpp"
+
 // For interacting with peer manager
 
 template<class T, std::size_t N>
@@ -30,4 +35,36 @@ struct peer_contact {
 };
 
 // For interacting with file_manager
-struct verified_piece {};
+
+using hash_t = std::array<std::byte, 20>;
+
+struct hash_wrt_request_t {
+
+  // piece: actual piece identifier
+  // buffer: completed byte buffer of actual piece data
+  // parole: if piece is a failed retried piece that should return hashes of individual blocks
+  //         to help isolate bad peers;
+
+  std::uint32_t              piece;
+  std::span<const std::byte> buffer;
+  bool                       parole;
+
+};
+
+enum class hash_wrt_status {
+  passed,
+  hash_mismatch,
+  io_failure
+};
+
+struct hash_wrt_response_t {
+
+  std::uint32_t       piece;
+  bool                status;
+  std::vector<hash_t> block_hashes;
+
+};
+
+using hash_reqt_channel_t = beamable_spsc_t<hash_wrt_request_t, bprotocol::constants::piece_channels_limit>;
+
+using hash_resp_channel_t = beamable_spsc_t<hash_wrt_response_t, bprotocol::constants::piece_channels_limit>;

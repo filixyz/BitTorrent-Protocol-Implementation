@@ -46,6 +46,14 @@ namespace bprotocol::constants {
     return std::uint64_t{1} << (max_piece_size_exponent - min_piece_size_exponent);
   }
 
+  inline static constexpr std::size_t max_assembler_allocation_budget_in_bytes
+    = std::uint64_t{1} << bprotocol::constants::max_piece_size_exponent;
+
+  inline const std::uint64_t& max_piece_size = max_assembler_allocation_budget_in_bytes;
+
+  inline static constexpr std::size_t piece_channels_limit
+    = max_assembler_allocation_budget_in_bytes / block_size;
+
   namespace peer {
     constexpr std::size_t max_reties = 3;
     constexpr std::size_t connect_timeout = 10;//seconds;
