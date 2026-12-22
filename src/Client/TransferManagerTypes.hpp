@@ -155,10 +155,6 @@ struct storage_key_t {
   std::size_t   key {};
   std::uint32_t cached_gen {};
 
-  void dispatch_hash() {}
-
-  void release() {}
-
 };
 
 struct assembler {
@@ -188,15 +184,15 @@ struct assembler {
   hash_reqt_channel_t&          hash_channel;
   DynamicBitset                 reserved;
 
-  static std::size_t invariant_asserting_slot_count(std::size_t piece_length) {
+  static std::size_t invariant_asserting_slot_count(std::size_t piece_length_) {
 
     assert(
-      piece_length != 0 &&
-      piece_length <= bprotocol::constants::max_assembler_allocation_budget_in_bytes  &&      // at leas one slot
-      slot_count(piece_length) <= bprotocol::constants::piece_channels_limit                  // fits the channel
+      piece_length_ != 0 &&
+      piece_length_ <= bprotocol::constants::max_assembler_allocation_budget_in_bytes  &&      // at leas one slot
+      slot_count(piece_length_) <= bprotocol::constants::piece_channels_limit                  // fits the channel
     );
 
-    return slot_count(piece_length);
+    return slot_count(piece_length_);
 
   }
 
@@ -637,7 +633,7 @@ struct manager_t {
 
     auto& storage = downloading.at(piece).storage;
 
-    pool.dispatch_hash(storage, piece, length_of(piece), false);
+    pool.dispatch_hash(storage, piece, length_of(piece), piece_obj.parole_mode);
 
   }
 
@@ -1035,6 +1031,11 @@ struct manager_t {
 
   }
 
+  // which is the decoder, should ensure the payload size is equal to .block_byte_len(piece, block) if is not equal peer is a malicious one
+  // and tthis function should not be called. The job of this function is too trust that the peer calling its being called for is of valid state
+  // that way if a valid rtt is returned it means block reciept was expected ergo went as planned, if a null optional rtt was returned
+  // the response by the peer is stale ergo ignored.
+  //
   std::optional<rtt_duration> on_block_received(std::uint32_t piece, std::uint32_t block, std::span<const std::byte> payload, peer_ref peer, requests_list_t& queue) {
 
     auto rtt = queue.pop_received_block(piece, block);
@@ -1054,7 +1055,9 @@ struct manager_t {
 
     assert( tracker.blame_map[block] == peer ); // can also break if endgame is imeplemented
 
-    assert( payload.size_bytes() == block_byte_len(piece, block) );
+    assert( payload.size_bytes() == block_byte_len(piece, block) ); // this is to ensure that the caller keeps the invariant that
+    // peer this function is being called for is a peer in valid state, responding with valid, correct and trusted data
+    // trusted as in, we trust the payload holds the invariants it should hold. This assert
 
     pool.write_block(tracker.storage, block, payload);
 
