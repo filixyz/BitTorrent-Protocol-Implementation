@@ -1038,6 +1038,10 @@ struct manager_t {
   //
   std::optional<rtt_duration> on_block_received(std::uint32_t piece, std::uint32_t block, std::span<const std::byte> payload, peer_ref peer, requests_list_t& queue) {
 
+    assert( payload.size_bytes() == block_byte_len(piece, block) ); // this is to ensure that the caller keeps the invariant that
+    // peer this function is being called for is a peer in valid state, responding with valid, correct and trusted data
+    // trusted as in, we trust the payload holds the invariants it should hold. This assert
+
     auto rtt = queue.pop_received_block(piece, block);
 
     // This is a late response from a peer that has had its former delagted blocks reclaimed
@@ -1054,10 +1058,6 @@ struct manager_t {
     // which pop_recieved_block will infer by returning a nulled rtt, prompting us to return early.
 
     assert( tracker.blame_map[block] == peer ); // can also break if endgame is imeplemented
-
-    assert( payload.size_bytes() == block_byte_len(piece, block) ); // this is to ensure that the caller keeps the invariant that
-    // peer this function is being called for is a peer in valid state, responding with valid, correct and trusted data
-    // trusted as in, we trust the payload holds the invariants it should hold. This assert
 
     pool.write_block(tracker.storage, block, payload);
 
