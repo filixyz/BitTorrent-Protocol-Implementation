@@ -1039,8 +1039,8 @@ struct manager_t {
   std::optional<rtt_duration> on_block_received(std::uint32_t piece, std::uint32_t block, std::span<const std::byte> payload, peer_ref peer, requests_list_t& queue) {
 
     assert( payload.size_bytes() == block_byte_len(piece, block) ); // this is to ensure that the caller keeps the invariant that
-    // peer this function is being called for is a peer in valid state, responding with valid, correct and trusted data
-    // trusted as in, we trust the payload holds the invariants it should hold. This assert
+    // the peer this function is being called for is of valid state, responding with valid, correct and trusted data
+    // trusted as in, we trust the payload holds the invariants it should hold, this assert is one of thos invariants
 
     auto rtt = queue.pop_received_block(piece, block);
 
