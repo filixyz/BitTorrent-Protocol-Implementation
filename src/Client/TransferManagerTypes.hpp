@@ -232,7 +232,7 @@ struct assembler {
 
   void release(const storage_key_t& slot) {
 
-    if ( slot.cached_gen != generations[slot.key] ) return;
+    assert(slot.cached_gen == generations[slot.key]);
 
     assert( reserved.test(slot.key) );
 
@@ -246,7 +246,7 @@ struct assembler {
 
   void write_block(const storage_key_t& slot, std::size_t block, std::span<const std::byte> raw_data) {
 
-    if ( slot.cached_gen != generations[slot.key] ) return;
+    assert(slot.cached_gen == generations[slot.key]);
 
     assert( raw_data.size_bytes() <= bprotocol::constants::block_size );
 
@@ -265,7 +265,7 @@ struct assembler {
 
   void dispatch_hash(const storage_key_t& slot, std::uint32_t piece, std::uint32_t length, bool parole) {
 
-    if ( slot.cached_gen != generations[slot.key] ) return;
+    assert(slot.cached_gen == generations[slot.key]);
 
     assert( reserved.test(slot.key) );
 
@@ -1028,6 +1028,22 @@ struct manager_t {
     }
 
     queue.reset(); // cleanse queue.
+
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> get_block_key_if_valid(std::uint32_t piece, std::uint32_t block_start, std::uint32_t length) const {
+
+    std::uint32_t block = block_start / bprotocol::constants::block_size;
+
+    if (
+      piece < piece_count()                                           && // is a valid piece
+      ( block_start & (bprotocol::constants::block_size - 1) ) == 0   && // block byte start is block size aligned
+      block < blocks_in(piece)                                        && // is an actual valid block
+      length == block_byte_len(piece, block)                             // block length is valid expected length
+    )
+      return block;
+    else
+      return std::nullopt;
 
   }
 
