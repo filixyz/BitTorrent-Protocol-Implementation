@@ -1031,6 +1031,8 @@ struct manager_t {
 
   }
 
+  // peers that offer block responses that fail this check should be treated as malicious
+  //
   [[nodiscard]] std::optional<std::uint32_t> get_block_key_if_valid(std::uint32_t piece, std::uint32_t block_start, std::uint32_t length) const {
 
     std::uint32_t block = block_start / bprotocol::constants::block_size;
