@@ -1,16 +1,21 @@
 #include "FileManager.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <numbers>
 #include <optional>
 #include <fcntl.h>
 #include <span>
 #include <stdexcept>
 #include <linux/limits.h>
 #include <string_view>
+#include <sys/stat.h>
 #include <system_error>
+#include <vector>
 
 file_mapper_t::file_mapper_t(std::filesystem::path directory, TorrentFile& torrent) {
 
@@ -96,6 +101,83 @@ std::optional<std::filesystem::path> file_mapper_t::if_valid_get_path (std::span
   ) return std::nullopt;
 
   return file_path;
+
+}
+
+int open_no_interrupt(const std::filesystem::path& path , int flags, std::error_code& caught_error) {
+
+  caught_error.clear();
+
+  static constexpr mode_t rw_r__r__ = 0644;
+
+  int open_response = file_t::not_opened;
+
+  do {
+
+    open_response = open( path.c_str(), flags , rw_r__r__ );
+
+  } while ( open_response == -1 && errno == EINTR);
+
+  if ( open_response == -1 ) caught_error.assign(errno, std::system_category());
+
+
+  return open_response;
+
+}
+
+int open_if_exists( const std::filesystem::path path, std::error_code& error ) {
+
+  static constexpr int exists_flags =  O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+
+  auto opened_file = open_no_interrupt( path, exists_flags, error );
+
+  if ( error.value() == ENOENT ) error.clear();
+
+  return opened_file;
+
+}
+
+int open_file( const std::filesystem::path path, std::error_code& error ) {
+
+  static constexpr int create_flags = O_CREAT | O_RDWR | O_CLOEXEC ;
+
+  auto opened_file = open_no_interrupt(path, create_flags, error);
+
+  if ( error.value() == EEXIST ) opened_file = open_if_exists(path, error);
+
+  return opened_file;
+
+}
+
+std::vector<std::uint32_t> FileManager::verified_downloaded_pieces() {
+
+  std::vector<std::uint32_t> verified_pieces {};
+
+  for (std::uint32_t piece {0}; piece < metainfo.get_piece_count(); ++piece) {
+
+    std::vector<file_piece_t> files_ranges = piece_map.files_for(piece);
+
+    bool hash_piece = true;
+
+    std::vector<std::byte> raw_piece (metainfo.get_piece_length(), {});
+
+    for (std::error_code errc; auto prange : files_ranges) {
+
+      auto& file = file_map.get_file_at(prange.file);
+
+      int open_response = open_if_exists(file.path, errc);
+
+      if ( errc && errc.value() != EEXIST) throw std::filesystem::filesystem_error ("piece checking error", file.path, errc);
+
+
+
+      // if we reach here it means that the file exists and the base permissions to ensure that we can read from it
+      // and hash the fragments of it that belong to the piece or we can write into the file when the missing piece is
+      // downloaded, the base requirements for the protocol to work.
+
+    }
+
+  }
 
 }
 

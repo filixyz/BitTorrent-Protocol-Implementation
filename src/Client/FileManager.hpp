@@ -1,19 +1,22 @@
 #pragma once
 #include "TorrentFile.hpp"
 #include "ThreadMessageTypes.hpp"
+#include <cstdint>
 #include <filesystem>
 #include <vector>
 
 struct file_t {
 
-  bool created {false};
-  int descriptor  {-1}; // -1 = no fd (not opened yet, or zero-size file)
-  const std::size_t size {0};
-  const std::filesystem::path path;
+  int                           descriptor  {not_opened};
+  const std::size_t             size        {0};
+  const std::filesystem::path   path;
 
   file_t(const std::filesystem::path _path, std::size_t _size)
     : size(_size), path(_path)
   {}
+
+  static constexpr int not_opened = -1;
+  static constexpr int empty_file = -2;
 
 };
 
@@ -23,10 +26,6 @@ struct file_piece_t {
   std::size_t size;
 };
 
-struct download_piece_t {
-  std::size_t index;
-  std::vector<std::byte> piece;
-};
 
 struct upload_piece_t {
   std::size_t index;
@@ -38,11 +37,6 @@ struct file_range {
   std::size_t start_byte;
   std::size_t end_byte;
 };
-
-using incoming_pieces_t=beamable_spsc_t<download_piece_t, 50>;
-
-using outgoing_pieces_t=beamable_spsc_t<upload_piece_t, 50>;
-
 
 class file_mapper_t {
 
@@ -83,11 +77,18 @@ public:
 
 struct FileManager {
 
-  file_mapper_t file_map;
-  piece_mapper_t piece_map;
+  TorrentFile&          metainfo;
+  file_mapper_t         file_map;
+  piece_mapper_t        piece_map;
+  hash_reqt_channel_t&  request_channel;
+  hash_resp_channel_t&  response_channel;
 
-  FileManager(std::filesystem::path path, TorrentFile& torrent):
-    file_map(path, torrent), piece_map(torrent, file_map)
+  FileManager(std::filesystem::path path, TorrentFile& torrent, hash_reqt_channel_t& reqt_channel ,hash_resp_channel_t& resp_channel)
+    : metainfo(torrent), file_map(path, torrent), piece_map(torrent, file_map), request_channel(reqt_channel), response_channel(resp_channel)
   {}
+
+  void handle_request( hash_wrt_request_t& );
+
+  std::vector<std::uint32_t> verified_downloaded_pieces() ;
 
 };

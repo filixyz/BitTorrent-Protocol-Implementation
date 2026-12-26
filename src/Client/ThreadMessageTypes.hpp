@@ -60,7 +60,7 @@ enum class hash_wrt_status {
 struct hash_wrt_response_t {
 
   std::uint32_t       piece;
-  bool                status;
+  hash_wrt_status     status;
   std::vector<hash_t> block_hashes;
 
 };

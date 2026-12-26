@@ -1038,14 +1038,15 @@ struct manager_t {
     std::uint32_t block = block_start / bprotocol::constants::block_size;
 
     if (
+
       piece < piece_count()                                           && // is a valid piece
       ( block_start & (bprotocol::constants::block_size - 1) ) == 0   && // block byte start is block size aligned
       block < blocks_in(piece)                                        && // is an actual valid block
       length == block_byte_len(piece, block)                             // block length is valid expected length
-    )
-      return block;
-    else
-      return std::nullopt;
+
+    ) return block;
+
+    else  return std::nullopt;
 
   }
 
