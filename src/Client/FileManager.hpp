@@ -3,6 +3,7 @@
 #include "ThreadMessageTypes.hpp"
 #include <cstdint>
 #include <filesystem>
+#include <system_error>
 #include <vector>
 
 struct file_t {
@@ -12,11 +13,13 @@ struct file_t {
   const std::filesystem::path   path;
 
   file_t(const std::filesystem::path _path, std::size_t _size)
-    : size(_size), path(_path)
-  {}
+    : size(_size), path(_path)  {}
+
+  bool is_opened() const { return descriptor > not_opened; }
+
+  void close() { ::close(descriptor); descriptor = not_opened; }
 
   static constexpr int not_opened = -1;
-  static constexpr int empty_file = -2;
 
 };
 
@@ -47,7 +50,7 @@ private:
 
   bool is_valid_name(const std::string_view name) const;
 
-  bool preallocate(file_t&);
+  bool preallocate(file_t&, std::error_code&);
 
   std::optional<std::filesystem::path> if_valid_get_path (std::span<const std::string_view> path) const;
 
@@ -63,6 +66,15 @@ public:
 
 };
 
+struct piece_range_t {
+
+  std::uint32_t inclusive_start {};
+  std::uint32_t exclusive_end   {};
+
+  bool for_empty_file () { return inclusive_start == exclusive_end; }
+
+};
+
 class piece_mapper_t {
 
   const std::size_t piece_length;
@@ -72,6 +84,8 @@ public:
 
   piece_mapper_t( TorrentFile&, file_mapper_t& );
   std::vector<file_piece_t> files_for(std::size_t piece_idx) const;
+  piece_range_t pieces_of (std::size_t file) const;
+
 
 };
 
@@ -89,6 +103,6 @@ struct FileManager {
 
   void handle_request( hash_wrt_request_t& );
 
-  std::vector<std::uint32_t> verified_downloaded_pieces() ;
+  std::vector<std::uint32_t> verified_downloaded_pieces( std::error_code& ) ;
 
 };

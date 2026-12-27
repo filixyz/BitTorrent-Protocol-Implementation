@@ -1,9 +1,11 @@
 #include "TorrentFile.hpp"
 #include "utils.hpp"
 #include "../Errorhandlers/BittorentErrors.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <span>
 #include "Hasher.hpp"
@@ -168,7 +170,7 @@ std::string_view TorrentFile::get_piece_hash(std::size_t index) const {
 
   int hash_index = index * hash_length;
 
-  return std::string_view(&piece_hashes[hash_index], hash_length);
+  return { &piece_hashes[hash_index], hash_length };
 
 }
 
@@ -203,4 +205,19 @@ std::optional<std::reference_wrapper< const ben::decoded_type::list>> TorrentFil
 
 std::size_t TorrentFile::get_file_count() const {
   return file_count;
+}
+
+
+std::int64_t TorrentFile::length_of_specific_piece(std::size_t piece) const {
+
+  return (piece < get_piece_count() - 1) ? get_piece_length() : get_download_size() - (piece * get_piece_count());
+
+}
+
+bool TorrentFile::verify_hash(std::size_t piece,  std::span<const std::byte> apparent_hash) const {
+
+  const auto verified_hash = std::as_bytes( std::span( get_piece_hash(piece) ) );
+
+  return std::ranges::equal(verified_hash, apparent_hash);
+
 }

@@ -2,11 +2,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <numbers>
 #include <optional>
 #include <fcntl.h>
 #include <span>
@@ -14,8 +14,12 @@
 #include <linux/limits.h>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <system_error>
+#include <unistd.h>
 #include <vector>
+#include "Hasher.hpp"
+#include "utils.hpp"
 
 file_mapper_t::file_mapper_t(std::filesystem::path directory, TorrentFile& torrent) {
 
@@ -125,67 +129,160 @@ int open_no_interrupt(const std::filesystem::path& path , int flags, std::error_
 
 }
 
-int open_if_exists( const std::filesystem::path path, std::error_code& error ) {
+int open_if_exists( const std::filesystem::path path, std::error_code& error ) noexcept {
 
   static constexpr int exists_flags =  O_RDWR | O_CLOEXEC | O_NOFOLLOW;
 
-  auto opened_file = open_no_interrupt( path, exists_flags, error );
+  auto file_descriptor = open_no_interrupt( path, exists_flags, error );
 
   if ( error.value() == ENOENT ) error.clear();
 
-  return opened_file;
+  return file_descriptor;
 
 }
 
-int open_file( const std::filesystem::path path, std::error_code& error ) {
+int open_file( const std::filesystem::path path, std::error_code& error ) noexcept {
 
-  static constexpr int create_flags = O_CREAT | O_RDWR | O_CLOEXEC ;
+  static constexpr int create_flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW;
 
-  auto opened_file = open_no_interrupt(path, create_flags, error);
+  auto file_descriptor = open_no_interrupt(path, create_flags, error);
 
-  if ( error.value() == EEXIST ) opened_file = open_if_exists(path, error);
-
-  return opened_file;
+  return file_descriptor;
 
 }
 
-std::vector<std::uint32_t> FileManager::verified_downloaded_pieces() {
+void sparse_allocate_no_interrupt(file_t& file, std::error_code& errc ) {
 
-  std::vector<std::uint32_t> verified_pieces {};
+  errc.clear();
 
-  for (std::uint32_t piece {0}; piece < metainfo.get_piece_count(); ++piece) {
+  int truncate_response ; do
 
-    std::vector<file_piece_t> files_ranges = piece_map.files_for(piece);
+    truncate_response = ftruncate(file.descriptor, file.size);
 
-    bool hash_piece = true;
+  while ( truncate_response != 0 && errno == EINTR );
 
-    std::vector<std::byte> raw_piece (metainfo.get_piece_length(), {});
+  if ( truncate_response == -1 ) {
 
-    for (std::error_code errc; auto prange : files_ranges) {
-
-      auto& file = file_map.get_file_at(prange.file);
-
-      int open_response = open_if_exists(file.path, errc);
-
-      if ( errc && errc.value() != EEXIST) throw std::filesystem::filesystem_error ("piece checking error", file.path, errc);
-
-
-
-      // if we reach here it means that the file exists and the base permissions to ensure that we can read from it
-      // and hash the fragments of it that belong to the piece or we can write into the file when the missing piece is
-      // downloaded, the base requirements for the protocol to work.
-
-    }
+    errc.assign(errno, std::system_category());
 
   }
 
 }
 
-bool file_mapper_t::preallocate(file_t& file) {
+ssize_t pread_no_interrupt( int source_fd, void* destination, file_piece_t& chunk_in_file, std::error_code& errc ) {
+
+  errc.clear();
+
+  ssize_t read_bytes; do
+
+    read_bytes = pread( source_fd, destination, chunk_in_file.size, chunk_in_file.offset );
+
+  while ( read_bytes == -1 && errno == EINTR );
+
+  if (std::error_code err; read_bytes < 0 ) err.assign( errno, std::system_category() );
+
+  return read_bytes;
+
+}
+
+ssize_t pwrite_no_interrupt( int destination_fd, void* source, file_piece_t& chunk_in_file, std::error_code& errc ) {
+
+  errc.clear();
+
+  ssize_t read_bytes; do
+
+    read_bytes = pwrite( destination_fd, source, chunk_in_file.size, chunk_in_file.offset );
+
+  while ( read_bytes == -1 && errno == EINTR );
+
+  if (std::error_code err; read_bytes < 0 ) err.assign( errno, std::system_category() );
+
+  return read_bytes;
+
+}
+
+
+std::vector<std::uint32_t> FileManager::verified_downloaded_pieces( std::error_code& errc ) {
+
+  errc.clear();
+
+  std::vector<std::uint32_t> verified_pieces {};
+
+  std::vector<std::byte> cache (metainfo.get_piece_length(), {});
+
+  for (std::uint32_t piece {0}; piece < metainfo.get_piece_count(); ++piece) {
+
+    std::vector<file_piece_t> files_ranges = piece_map.files_for(piece);
+
+    ssize_t cached_bytes {0};
+
+    for ( auto prange : files_ranges ) {
+
+      auto& file = file_map.get_file_at(prange.file);
+
+      file.descriptor = open_if_exists(file.path, errc);
+
+      if ( errc ) return verified_pieces;
+
+      // if file is not opened it means file does not exists hence piece is not complete
+
+      if ( !file.is_opened() ) break;
+
+      ssize_t read_bytes = pread_no_interrupt( file.descriptor, &cache[cached_bytes], prange, errc );
+
+      if ( errc ) return verified_pieces;
+
+      cached_bytes += read_bytes;
+
+      // not enough data was available in the file to read, file is shorter than expected
+      //
+      if ( static_cast<std::size_t> ( read_bytes ) != prange.size ) {
+
+        sparse_allocate_no_interrupt( file, errc );
+
+        if ( errc ) return verified_pieces;
+
+        break;
+
+      }
+
+    }
+
+    if ( const int64_t piece_size = metainfo.length_of_specific_piece(piece); cached_bytes == piece_size ) {
+
+      std::span<const std::byte> piece_cache { cache.begin(), static_cast<std::size_t> ( piece_size ) };
+
+      const auto apparent_hash = Hasher::get_sha1(piece_cache);
+
+      if ( metainfo.verify_hash( piece, apparent_hash ) ) verified_pieces.push_back(piece);
+
+    }
+
+    cached_bytes = 0;
+
+  }
+
+  return verified_pieces;
+
+}
+
+bool file_mapper_t::preallocate(file_t& file, std::error_code& errc) {
+
+  errc.clear();
+
+  assert( !file.is_opened() );
 
   std::filesystem::create_directories(file.path.parent_path());
 
   // allocate here.
+
+  file.descriptor = open_file(file.path, errc);
+
+  if ( errc ) return false;
+
+  sparse_allocate_no_interrupt(file, errc);
+
+  if (errc) return false;
 
   return true;
 
@@ -245,6 +342,23 @@ piece_mapper_t::piece_mapper_t(TorrentFile& torrent, file_mapper_t& file_mapper)
 
     ++file_index;
   }
+
+}
+
+piece_range_t piece_mapper_t::pieces_of ( std::size_t file_index ) const {
+
+  assert ( file_index < file_ranges.size() );
+
+  const file_range& file = file_ranges[file_index];
+
+  if ( file.end_byte == file.start_byte ) return { 0, 0 };
+
+  return {
+
+    .inclusive_start  = static_cast<std::uint32_t> ( file.start_byte / piece_length ) ,
+    .exclusive_end    = static_cast<std::uint32_t> ( utils::ceil_div(file.end_byte, piece_length) )
+
+  };
 
 }
 
