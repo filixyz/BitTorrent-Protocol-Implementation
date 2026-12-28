@@ -179,7 +179,7 @@ ssize_t pread_no_interrupt( int source_fd, void* destination, file_piece_t& chun
 
   while ( read_bytes == -1 && errno == EINTR );
 
-  if (std::error_code err; read_bytes < 0 ) err.assign( errno, std::system_category() );
+  if ( read_bytes == -1 ) errc.assign( errno, std::system_category() );
 
   return read_bytes;
 
@@ -195,7 +195,7 @@ ssize_t pwrite_no_interrupt( int destination_fd, void* source, file_piece_t& chu
 
   while ( read_bytes == -1 && errno == EINTR );
 
-  if (std::error_code err; read_bytes < 0 ) err.assign( errno, std::system_category() );
+  if ( read_bytes == -1 ) errc.assign( errno, std::system_category() );
 
   return read_bytes;
 
