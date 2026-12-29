@@ -18,6 +18,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <vector>
+#include "DynamicBitset.hpp"
 #include "Hasher.hpp"
 #include "utils.hpp"
 
@@ -51,6 +52,22 @@ void file_mapper_t::index_file(std::span<const std::string_view> path_names, std
   if (!path) throw std::runtime_error{"Invalid file path from torrent"};
 
   table.emplace_back( path.value(), size );
+
+}
+
+void FileManager::create_all_empty_files() {
+
+  for ( auto& file : file_map.table) {
+
+    if ( std::error_code errc;  file.size == 0 ) {
+
+      file_map.preallocate(file, errc);
+      file.close();
+
+      if ( errc ) throw std::filesystem::filesystem_error("Error preallocating:", file.path, errc);
+
+    }
+  }
 
 }
 
@@ -159,7 +176,7 @@ void sparse_allocate_no_interrupt( const file_t& file, std::error_code& errc ) {
 
   int truncate_response ; do
 
-    truncate_response = ftruncate(file.descriptor, file.size);
+    truncate_response = ftruncate( file.descriptor, static_cast<off_t>(file.size) );
 
   while ( truncate_response != 0 && errno == EINTR );
 
@@ -221,7 +238,13 @@ ssize_t pwrite_no_interrupt( int destination_fd, const std::byte* source, const 
 
     }
 
-    if (pwrite_response == 0) break;
+    if (pwrite_response == 0) {
+
+      errc = std::make_error_code( std::errc::io_error ); // THis should (ideally) never be happen
+
+      break;
+
+    }
 
     done += pwrite_response;
 
@@ -251,11 +274,11 @@ std::error_code if_truncated_normalize( file_t& file ) {
 
 }
 
-std::vector<std::uint32_t> FileManager::open_existings_get_verified( std::error_code& errc ) {
+DynamicBitset FileManager::open_existings_get_verified( std::error_code& errc ) {
 
   errc.clear();
 
-  std::vector<std::uint32_t> verified_pieces {};
+  DynamicBitset bitfield { metainfo.get_piece_count() };
 
   std::vector<std::byte> cache (metainfo.get_piece_length(), {});
 
@@ -271,7 +294,7 @@ std::vector<std::uint32_t> FileManager::open_existings_get_verified( std::error_
 
       if (!file.is_opened()) file.descriptor = open_if_exists(file.path, errc);
 
-      if (errc) return verified_pieces;
+      if (errc) return bitfield;
 
     }
 
@@ -285,7 +308,7 @@ std::vector<std::uint32_t> FileManager::open_existings_get_verified( std::error_
 
       ssize_t read_bytes = pread_no_interrupt( file.descriptor, &cache[cached_bytes], prange, errc );
 
-      if ( errc ) return verified_pieces;
+      if ( errc ) return bitfield;
 
       cached_bytes += read_bytes;
 
@@ -301,17 +324,17 @@ std::vector<std::uint32_t> FileManager::open_existings_get_verified( std::error_
 
       const auto apparent_hash = Hasher::get_sha1(piece_cache);
 
-      if ( metainfo.verify_hash( piece, apparent_hash ) ) verified_pieces.push_back(piece);
+      if ( metainfo.verify_hash( piece, apparent_hash ) ) bitfield.set(piece);
 
     }
 
   }
 
-  return verified_pieces;
+  return bitfield;
 
 }
 
-std::vector<std::uint32_t> FileManager::normalize_recheck(std::error_code & err) {
+DynamicBitset FileManager::normalize_recheck(std::error_code & err) {
 
   auto validated_pieces = open_existings_get_verified(err);
 
@@ -478,5 +501,10 @@ file_t& file_mapper_t::get_file_at(std::size_t file_idx) {
   assert(file_idx < table.size());
 
   return table[file_idx];
+
+}
+
+
+void FileManager::handle_request( hash_wrt_request_t& ) {
 
 }

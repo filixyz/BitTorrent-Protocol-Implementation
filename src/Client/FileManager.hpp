@@ -1,4 +1,5 @@
 #pragma once
+#include "DynamicBitset.hpp"
 #include "TorrentFile.hpp"
 #include "ThreadMessageTypes.hpp"
 #include <cstdint>
@@ -20,6 +21,8 @@ struct file_t {
   void close() { ::close(descriptor); descriptor = not_opened; }
 
   static constexpr int not_opened = -1;
+
+  ~file_t() { if (is_opened()) close(); }
 
 };
 
@@ -100,12 +103,18 @@ struct FileManager {
 
   FileManager(std::filesystem::path path, TorrentFile& torrent, hash_reqt_channel_t& reqt_channel ,hash_resp_channel_t& resp_channel)
     : metainfo(torrent), file_map(path, torrent), piece_map(torrent, file_map), request_channel(reqt_channel), response_channel(resp_channel)
-  {}
+  {
+    create_all_empty_files();
+  }
 
   void handle_request( hash_wrt_request_t& );
 
-  std::vector<std::uint32_t> open_existings_get_verified( std::error_code& );
+  DynamicBitset open_existings_get_verified( std::error_code& );
 
-  std::vector<std::uint32_t> normalize_recheck(std::error_code&);
+  DynamicBitset normalize_recheck(std::error_code&);
+
+private:
+
+  void create_all_empty_files();
 
 };
