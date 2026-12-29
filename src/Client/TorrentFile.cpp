@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include "Hasher.hpp"
+#include "Constants.hpp"
 
 TorrentFile::TorrentFile(const std::filesystem::path pathname) {
 
@@ -208,16 +209,40 @@ std::size_t TorrentFile::get_file_count() const {
 }
 
 
+bool TorrentFile::verify_hash(std::size_t piece,  std::span<const std::byte> apparent_hash) const {
+
+  const auto verified_hash = std::as_bytes( std::span( get_piece_hash(piece) ) );
+
+  return std::ranges::equal(verified_hash, apparent_hash);
+
+}
+
 std::int64_t TorrentFile::length_of_specific_piece(std::size_t piece) const {
 
   return (piece < get_piece_count() - 1) ? get_piece_length() : get_download_size() - (piece * get_piece_count());
 
 }
 
-bool TorrentFile::verify_hash(std::size_t piece,  std::span<const std::byte> apparent_hash) const {
+std::size_t TorrentFile::blocks_in(std::size_t piece) const {
 
-  const auto verified_hash = std::as_bytes( std::span( get_piece_hash(piece) ) );
+  return utils::ceil_div( static_cast<std::size_t>(length_of_specific_piece(piece)) , bprotocol::constants::block_size );
 
-  return std::ranges::equal(verified_hash, apparent_hash);
+}
+
+std::size_t TorrentFile::block_byte_start(std::size_t offset) const {
+
+  return offset * bprotocol::constants::block_size;
+
+}
+
+std::size_t TorrentFile::block_byte_len(std::size_t piece, std::size_t offset) const {
+
+  const std::size_t block_start = block_byte_start(offset);
+
+  const std::size_t piece_len = length_of_specific_piece(piece);
+
+  assert (block_start < piece_len);
+
+  return std::min( bprotocol::constants::block_size, piece_len - block_start );
 
 }

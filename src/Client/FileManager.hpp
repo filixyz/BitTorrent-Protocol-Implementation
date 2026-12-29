@@ -107,7 +107,7 @@ struct FileManager {
     create_all_empty_files();
   }
 
-  void handle_request( hash_wrt_request_t& );
+  hash_wrt_response_t handle_request( const hash_wrt_request_t&, std::error_code& );
 
   DynamicBitset open_existings_get_verified( std::error_code& );
 

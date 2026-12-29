@@ -20,6 +20,7 @@
 #include <vector>
 #include "DynamicBitset.hpp"
 #include "Hasher.hpp"
+#include "ThreadMessageTypes.hpp"
 #include "utils.hpp"
 
 file_mapper_t::file_mapper_t(std::filesystem::path directory, TorrentFile& torrent) {
@@ -505,6 +506,81 @@ file_t& file_mapper_t::get_file_at(std::size_t file_idx) {
 }
 
 
-void FileManager::handle_request( hash_wrt_request_t& ) {
+hash_wrt_response_t FileManager::handle_request( const hash_wrt_request_t& request , std::error_code& error) {
+
+  error.clear();
+
+  hash_wrt_response_t response {};
+
+  response.piece = request.piece;
+
+  assert (request.buffer.size_bytes() == static_cast<size_t> ( metainfo.length_of_specific_piece(request.piece)) );
+
+  const auto apparent_hash = Hasher::get_sha1( request.buffer );
+
+  if ( metainfo.verify_hash( request.piece, apparent_hash ) ) {
+
+    const auto piece_chunks = piece_map.files_for(request.piece);
+
+    ssize_t current_offset = 0;
+
+    for ( const auto& chunk : piece_chunks ) {
+
+      file_t& owner_file = file_map.get_file_at(chunk.file);
+
+      if ( !owner_file.is_opened() ) {
+
+        file_map.preallocate(owner_file, error);
+
+        if ( error ) break;
+
+        assert(owner_file.is_opened());
+
+      }
+
+      const std::byte* read_address = request.buffer.data() + current_offset;
+
+      ssize_t written = pwrite_no_interrupt( owner_file.descriptor, read_address, chunk, error );
+
+      if (error) break;
+
+      assert( static_cast<std::size_t>(written) == chunk.size );
+
+      current_offset += written;
+
+    }
+
+    if  (!error)  response.status = hash_wrt_status::passed;
+    else          response.status = hash_wrt_status::io_failure;
+
+  } else {
+
+    response.status = hash_wrt_status::hash_mismatch;
+
+  }
+
+  if ( error ) return response;
+
+  if (
+    (  request.parole and response.status == hash_wrt_status::passed  )
+                                  or
+    ( !request.parole and response.status == hash_wrt_status::hash_mismatch )
+  ) {
+
+    const std::size_t block_count = metainfo.blocks_in(request.piece);
+
+    for ( std::size_t block {0}; block < block_count; ++block) {
+
+      std::span<const std::byte> raw_block = request.buffer.subspan(
+        metainfo.block_byte_start(block), metainfo.block_byte_len(request.piece, block)
+      );
+
+      response.block_hashes.push_back( Hasher::get_sha1(raw_block) );
+
+    }
+
+  }
+
+  return response;
 
 }
