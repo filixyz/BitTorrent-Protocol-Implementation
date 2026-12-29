@@ -522,7 +522,7 @@ hash_wrt_response_t FileManager::handle_request( const hash_wrt_request_t& reque
 
     const auto piece_chunks = piece_map.files_for(request.piece);
 
-    ssize_t current_offset = 0;
+    std::size_t current_offset = 0;
 
     for ( const auto& chunk : piece_chunks ) {
 
