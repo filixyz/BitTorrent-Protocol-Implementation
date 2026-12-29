@@ -19,7 +19,7 @@ struct file_t {
   bool is_opened() const { return descriptor > not_opened; }
 
   void close() {
-    if (!is_opened()) { ::close(descriptor);  descriptor = not_opened;  }
+    if ( !is_opened() ) { ::close(descriptor);  descriptor = not_opened;  }
   }
 
   static constexpr int not_opened = -1;
