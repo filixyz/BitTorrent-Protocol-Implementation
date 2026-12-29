@@ -41,22 +41,23 @@ struct file_range {
   std::size_t end_byte;
 };
 
-class file_mapper_t {
-
-  std::filesystem::path root_directory;
-  std::vector<file_t> file_table;
+struct file_mapper_t {
 
 private:
+
+  std::filesystem::path root_directory;
+
+public:
+
+  std::vector<file_t> table;
+
+  file_mapper_t(std::filesystem::path directory, TorrentFile& torrent);
 
   bool is_valid_name(const std::string_view name) const;
 
   bool preallocate(file_t&, std::error_code&);
 
   std::optional<std::filesystem::path> if_valid_get_path (std::span<const std::string_view> path) const;
-
-public:
-
-  file_mapper_t(std::filesystem::path directory, TorrentFile& torrent);
 
   file_t& get_file_at(std::size_t file_idx);
 
@@ -103,6 +104,8 @@ struct FileManager {
 
   void handle_request( hash_wrt_request_t& );
 
-  std::vector<std::uint32_t> verified_downloaded_pieces( std::error_code& ) ;
+  std::vector<std::uint32_t> open_existings_get_verified( std::error_code& );
+
+  std::vector<std::uint32_t> normalize_recheck(std::error_code&);
 
 };

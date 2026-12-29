@@ -23,7 +23,7 @@
 
 file_mapper_t::file_mapper_t(std::filesystem::path directory, TorrentFile& torrent) {
 
-  file_table.reserve(torrent.get_file_count());
+  table.reserve(torrent.get_file_count());
 
   std::error_code err;
   root_directory = std::filesystem::weakly_canonical(directory, err);
@@ -50,7 +50,7 @@ void file_mapper_t::index_file(std::span<const std::string_view> path_names, std
 
   if (!path) throw std::runtime_error{"Invalid file path from torrent"};
 
-  file_table.emplace_back( path.value(), size );
+  table.emplace_back( path.value(), size );
 
 }
 
@@ -110,6 +110,8 @@ std::optional<std::filesystem::path> file_mapper_t::if_valid_get_path (std::span
 
 int open_no_interrupt(const std::filesystem::path& path , int flags, std::error_code& caught_error) {
 
+  static_assert( file_t::not_opened == -1 );
+
   caught_error.clear();
 
   static constexpr mode_t rw_r__r__ = 0644;
@@ -120,16 +122,16 @@ int open_no_interrupt(const std::filesystem::path& path , int flags, std::error_
 
     open_response = open( path.c_str(), flags , rw_r__r__ );
 
-  } while ( open_response == -1 && errno == EINTR);
+  } while ( open_response == file_t::not_opened && errno == EINTR);
 
-  if ( open_response == -1 ) caught_error.assign(errno, std::system_category());
+  if ( open_response == file_t::not_opened )  caught_error.assign(errno, std::system_category() );
 
 
   return open_response;
 
 }
 
-int open_if_exists( const std::filesystem::path path, std::error_code& error ) noexcept {
+int open_if_exists( const std::filesystem::path& path, std::error_code& error ) noexcept {
 
   static constexpr int exists_flags =  O_RDWR | O_CLOEXEC | O_NOFOLLOW;
 
@@ -141,7 +143,7 @@ int open_if_exists( const std::filesystem::path path, std::error_code& error ) n
 
 }
 
-int open_file( const std::filesystem::path path, std::error_code& error ) noexcept {
+int open_file( const std::filesystem::path& path, std::error_code& error ) noexcept {
 
   static constexpr int create_flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW;
 
@@ -151,7 +153,7 @@ int open_file( const std::filesystem::path path, std::error_code& error ) noexce
 
 }
 
-void sparse_allocate_no_interrupt(file_t& file, std::error_code& errc ) {
+void sparse_allocate_no_interrupt( const file_t& file, std::error_code& errc ) {
 
   errc.clear();
 
@@ -169,40 +171,87 @@ void sparse_allocate_no_interrupt(file_t& file, std::error_code& errc ) {
 
 }
 
-ssize_t pread_no_interrupt( int source_fd, void* destination, file_piece_t& chunk_in_file, std::error_code& errc ) {
+ssize_t pread_no_interrupt( int source_fd, std::byte* destination, const file_piece_t& chunk, std::error_code& errc ) {
 
   errc.clear();
 
-  ssize_t read_bytes; do
+  ssize_t done {0};
 
-    read_bytes = pread( source_fd, destination, chunk_in_file.size, chunk_in_file.offset );
+  while ( static_cast<std::size_t>( done ) != chunk.size) {
 
-  while ( read_bytes == -1 && errno == EINTR );
+    ssize_t pread_response = pread( source_fd, destination + done, chunk.size - done, static_cast<off_t>( chunk.offset + done ) );
 
-  if ( read_bytes == -1 ) errc.assign( errno, std::system_category() );
+    if ( pread_response < 0 ) {
 
-  return read_bytes;
+      if (errno == EINTR) continue;
+
+      errc.assign( errno, std::system_category() );
+
+      break;
+
+    }
+
+    if (pread_response == 0) break;
+
+    done += pread_response;
+
+  }
+
+  return done;
 
 }
 
-ssize_t pwrite_no_interrupt( int destination_fd, void* source, file_piece_t& chunk_in_file, std::error_code& errc ) {
+ssize_t pwrite_no_interrupt( int destination_fd, const std::byte* source, const file_piece_t& chunk, std::error_code& errc ) {
 
   errc.clear();
 
-  ssize_t read_bytes; do
+  ssize_t done {0};
 
-    read_bytes = pwrite( destination_fd, source, chunk_in_file.size, chunk_in_file.offset );
+  while ( static_cast<std::size_t>( done ) != chunk.size) {
 
-  while ( read_bytes == -1 && errno == EINTR );
+    ssize_t pwrite_response = pwrite( destination_fd, source + done, chunk.size - done, static_cast<off_t>( chunk.offset + done ) );
 
-  if ( read_bytes == -1 ) errc.assign( errno, std::system_category() );
+    if ( pwrite_response < 0 ) {
 
-  return read_bytes;
+      if (errno == EINTR) continue;
+
+      errc.assign( errno, std::system_category() );
+
+      break;
+
+    }
+
+    if (pwrite_response == 0) break;
+
+    done += pwrite_response;
+
+  }
+
+  return done;
 
 }
 
+std::error_code if_truncated_normalize( file_t& file ) {
 
-std::vector<std::uint32_t> FileManager::verified_downloaded_pieces( std::error_code& errc ) {
+  struct stat file_stat {};
+
+  int stat_response {}; do
+
+    stat_response = fstat( file.descriptor, &file_stat );
+
+  while ( stat_response < 0 and errno == EINTR );
+
+  if ( stat_response == -1 ) return { errno, std::system_category() };
+
+  std::error_code errc;
+
+  if ( file_stat.st_size < static_cast<off_t>(file.size) )  sparse_allocate_no_interrupt( file, errc );
+
+  return errc;
+
+}
+
+std::vector<std::uint32_t> FileManager::open_existings_get_verified( std::error_code& errc ) {
 
   errc.clear();
 
@@ -216,13 +265,19 @@ std::vector<std::uint32_t> FileManager::verified_downloaded_pieces( std::error_c
 
     ssize_t cached_bytes {0};
 
+    for( const auto& fp : files_ranges ) {
+
+      auto& file = file_map.get_file_at(fp.file);
+
+      if (!file.is_opened()) file.descriptor = open_if_exists(file.path, errc);
+
+      if (errc) return verified_pieces;
+
+    }
+
     for ( auto prange : files_ranges ) {
 
       auto& file = file_map.get_file_at(prange.file);
-
-      file.descriptor = open_if_exists(file.path, errc);
-
-      if ( errc ) return verified_pieces;
 
       // if file is not opened it means file does not exists hence piece is not complete
 
@@ -235,16 +290,8 @@ std::vector<std::uint32_t> FileManager::verified_downloaded_pieces( std::error_c
       cached_bytes += read_bytes;
 
       // not enough data was available in the file to read, file is shorter than expected
-      //
-      if ( static_cast<std::size_t> ( read_bytes ) != prange.size ) {
 
-        sparse_allocate_no_interrupt( file, errc );
-
-        if ( errc ) return verified_pieces;
-
-        break;
-
-      }
+      if ( static_cast<std::size_t> ( read_bytes ) != prange.size ) break;
 
     }
 
@@ -258,13 +305,32 @@ std::vector<std::uint32_t> FileManager::verified_downloaded_pieces( std::error_c
 
     }
 
-    cached_bytes = 0;
-
   }
 
   return verified_pieces;
 
 }
+
+std::vector<std::uint32_t> FileManager::normalize_recheck(std::error_code & err) {
+
+  auto validated_pieces = open_existings_get_verified(err);
+
+  if (err) return validated_pieces;
+
+  for ( file_t& file : file_map.table ) {
+
+    if ( !file.is_opened() ) continue;
+
+    err = if_truncated_normalize(file);
+
+    if (err) return validated_pieces;
+
+  }
+
+  return validated_pieces;
+
+}
+
 
 bool file_mapper_t::preallocate(file_t& file, std::error_code& errc) {
 
@@ -272,7 +338,9 @@ bool file_mapper_t::preallocate(file_t& file, std::error_code& errc) {
 
   assert( !file.is_opened() );
 
-  std::filesystem::create_directories(file.path.parent_path());
+  std::filesystem::create_directories( file.path.parent_path(), errc );
+
+  if (errc) return false;
 
   // allocate here.
 
@@ -280,7 +348,7 @@ bool file_mapper_t::preallocate(file_t& file, std::error_code& errc) {
 
   if ( errc ) return false;
 
-  sparse_allocate_no_interrupt(file, errc);
+  errc = if_truncated_normalize(file);
 
   if (errc) return false;
 
@@ -407,8 +475,8 @@ std::vector<file_piece_t> piece_mapper_t::files_for(std::size_t piece_index) con
 
 file_t& file_mapper_t::get_file_at(std::size_t file_idx) {
 
-  assert(file_idx < file_table.size());
+  assert(file_idx < table.size());
 
-  return file_table[file_idx];
+  return table[file_idx];
 
 }
