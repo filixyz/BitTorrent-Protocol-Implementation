@@ -219,7 +219,7 @@ bool TorrentFile::verify_hash(std::size_t piece,  std::span<const std::byte> app
 
 std::int64_t TorrentFile::length_of_specific_piece(std::size_t piece) const {
 
-  return (piece < get_piece_count() - 1) ? get_piece_length() : get_download_size() - (piece * get_piece_count());
+  return (piece < get_piece_count() - 1) ? get_piece_length() : get_download_size() - (piece * get_piece_length());
 
 }
 
